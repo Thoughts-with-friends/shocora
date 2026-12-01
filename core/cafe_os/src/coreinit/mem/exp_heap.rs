@@ -27,6 +27,15 @@ pub struct ExpHeap {
     free: BTreeMap<u32, u32>,
     /// Live allocations, address → size.
     used: BTreeMap<u32, u32>,
+    /// Group id and direction (true: from the top) of each live allocation.
+    #[serde(default)]
+    blocks: BTreeMap<u32, (u16, bool)>,
+    /// Allocation mode: 0 takes the first block that fits, 1 the smallest.
+    #[serde(default)]
+    mode: u16,
+    /// Group id given to new allocations.
+    #[serde(default)]
+    group: u16,
 }
 
 impl ExpHeap {
@@ -37,7 +46,15 @@ impl ExpHeap {
         if end > start_aligned {
             free.insert(start_aligned, end - start_aligned);
         }
-        Self { start: start_aligned, end, free, used: BTreeMap::new() }
+        Self {
+            start: start_aligned,
+            end,
+            free,
+            used: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            mode: 0,
+            group: 0,
+        }
     }
 
     #[inline]
@@ -72,10 +89,15 @@ impl ExpHeap {
                 address,
             ))
         };
-        let found = if align < 0 {
-            self.free.iter().rev().find_map(fits)
-        } else {
-            self.free.iter().find_map(fits)
+        // Mode 1 takes the smallest block that fits, as Cemu's search does.
+        let smallest = |candidates: &mut dyn Iterator<Item = (u32, u32, u32)>| {
+            candidates.min_by_key(|&(_, block_size, _)| block_size)
+        };
+        let found = match (align < 0, self.mode & 1 == 1) {
+            (true, false) => self.free.iter().rev().find_map(fits),
+            (false, false) => self.free.iter().find_map(fits),
+            (true, true) => smallest(&mut self.free.iter().rev().filter_map(fits)),
+            (false, true) => smallest(&mut self.free.iter().filter_map(fits)),
         };
         let (block, block_size, address) = found?;
 
@@ -88,12 +110,20 @@ impl ExpHeap {
             self.free.insert(address + size, tail);
         }
         self.used.insert(address, size);
+        self.blocks.insert(address, (self.group, align < 0));
         Some(address)
     }
 
     /// Frees an allocation; returns `false` for unknown addresses.
     pub fn free(&mut self, address: u32) -> bool {
-        let Some(mut size) = self.used.remove(&address) else { return false };
+        let Some(size) = self.used.remove(&address) else { return false };
+        self.blocks.remove(&address);
+        self.release(address, size);
+        true
+    }
+
+    /// Returns `[address, address + size)` to the free blocks, merging neighbours.
+    fn release(&mut self, address: u32, mut size: u32) {
         let mut start = address;
         if let Some((&prev, &prev_size)) = self.free.range(..address).next_back() {
             if prev + prev_size == address {
@@ -106,7 +136,72 @@ impl ExpHeap {
             size += next_size;
         }
         self.free.insert(start, size);
-        true
+    }
+
+    /// `MEMSetAllocModeForExpHeap`: sets bit 0 (Cemu only ever sets it) and returns the old mode.
+    pub fn set_mode(&mut self, mode: u16) -> u16 {
+        let old = self.mode & 1;
+        self.mode |= mode & 1;
+        old
+    }
+
+    pub const fn mode(&self) -> u16 {
+        self.mode & 1
+    }
+
+    /// Sets the group id of new allocations; returns the old one.
+    pub fn set_group(&mut self, group: u16) -> u16 {
+        std::mem::replace(&mut self.group, group)
+    }
+
+    pub const fn group(&self) -> u16 {
+        self.group
+    }
+
+    /// Group id and direction of the allocation at `address`.
+    pub fn block_info(&self, address: u32) -> Option<(u16, bool)> {
+        self.blocks.get(&address).copied()
+    }
+
+    /// `MEMResizeForMBlockExpHeap`: shrinks the allocation, or grows it into the free block
+    /// right after it. Returns the new size, or 0 when it cannot grow.
+    pub fn resize(&mut self, address: u32, size: u32) -> u32 {
+        let Some(&old) = self.used.get(&address) else { return 0 };
+        let size = size.max(1).next_multiple_of(4);
+        if size <= old {
+            if size < old {
+                self.used.insert(address, size);
+                self.release(address + size, old - size);
+            }
+            return size;
+        }
+        let Some(next) = self.free.get(&(address + old)).copied() else { return 0 };
+        if size > old + next {
+            return 0;
+        }
+        self.free.remove(&(address + old));
+        if old + next > size {
+            self.free.insert(address + size, old + next - size);
+        }
+        self.used.insert(address, size);
+        size
+    }
+
+    /// `MEMAdjustExpHeap`: drops the free space at the top of the heap. Returns the heap's new
+    /// end, or `None` when the top is in use.
+    pub fn adjust(&mut self) -> Option<u32> {
+        let (&last, &size) = self.free.iter().next_back()?;
+        if last + size != self.end {
+            return None;
+        }
+        self.free.remove(&last);
+        self.end = last;
+        Some(last)
+    }
+
+    /// Live allocations, lowest first.
+    pub fn allocations(&self) -> impl Iterator<Item = u32> + '_ {
+        self.used.keys().copied()
     }
 
     /// Size of the largest allocation possible with `align`.

@@ -35,21 +35,32 @@
 //! high-level emulation). Terms such as HLE, JIT or shader are explained in
 //! `docs/guide/wiiu_term.md`.
 pub mod aoc;
+pub mod avm;
+pub mod camera;
 pub mod coreinit;
 pub mod dmae;
+pub mod erreula;
 pub mod fast;
 pub mod gx2;
 pub mod h264;
 pub mod hle;
 pub mod mic;
+pub mod nfc;
 pub mod nn;
+pub mod nn_ac;
+pub mod nn_acp;
+pub mod nn_nfp;
+pub mod nn_nim;
 pub mod padscore;
 pub mod patches;
 pub mod proc_ui;
 pub mod process;
 pub mod registry;
+pub mod small_libs;
 pub mod sndcore2;
 pub mod swkbd;
+pub mod sysapp;
+pub mod tcl;
 pub mod vpad;
 pub mod zlib125;
 
@@ -91,10 +102,50 @@ pub struct CafeOs {
     pub console: Vec<String>,
     /// Set by `exit`/`_Exit`.
     pub exit_code: Option<i32>,
+    /// Set with `exit_code` when the title asked to be started again (`OSRestartGame`).
+    #[serde(default)]
+    pub relaunch: bool,
+    /// `nn_nfp` reader state.
+    #[serde(default)]
+    pub nfp: nn_nfp::NfpState,
+    /// `nn_fp` friend service.
+    #[serde(default)]
+    pub fp: nn::fp::FpState,
+    /// `nn_boss` tasks (SpotPass).
+    #[serde(default)]
+    pub boss: nn::boss::BossState,
+    /// `nfc` / `ntag` channels.
+    #[serde(default)]
+    pub nfc: nfc::NfcState,
+    /// `nn::act::EnableParentalControlCheck`.
+    #[serde(default)]
+    pub act_parental_check: bool,
+    /// Guest code ranges an HLE call rewrote (`OSCodegenCopy`, `ICInvalidateRange`), for the
+    /// emulator to drop their translations right after the call.
+    #[serde(skip)]
+    pub code_invalidations: Vec<(u32, u32)>,
     /// Set when the guest waits for vsync: the current frame should end.
     pub frame_done: bool,
     /// Downloadable content installed for the title, as `nn_aoc` lists it.
     pub aoc: Vec<aoc::AocTitle>,
+    /// The next `nn_temp` temporary directory id (Cemu's sequence).
+    #[serde(default)]
+    pub temp_id: Option<u64>,
+    /// `nn_uds`'s workspace, once allocated.
+    #[serde(default)]
+    pub uds_workspace: Option<u32>,
+    /// `nn_sl`'s default white list accessor, once made.
+    #[serde(default)]
+    pub sl_accessor: Option<u32>,
+    /// `nn_ndm`'s daemons.
+    #[serde(default)]
+    pub ndm: small_libs::NdmState,
+    /// The GamePad cameras the title created.
+    #[serde(default)]
+    pub camera: camera::CameraState,
+    /// The error viewer.
+    #[serde(default)]
+    pub erreula: erreula::ErrEulaState,
     /// Movie decoders waiting for their output callback to return.
     #[serde(default)]
     pub h264: h264::H264State,
@@ -113,6 +164,9 @@ pub struct CafeOs {
     /// Title ID of the running title (0 for homebrew), for title-specific behaviour.
     #[serde(default)]
     pub title_id: u64,
+    /// SDK version of the running title (Cemu's 999999 for a lone RPX).
+    #[serde(default = "standalone_sdk_version")]
+    pub sdk_version: u32,
 }
 
 impl CafeOs {
@@ -121,6 +175,15 @@ impl CafeOs {
 
         registry.register_functions(coreinit::EXPORTS);
         registry.register_functions(coreinit::thread::EXPORTS);
+        registry.register_functions(coreinit::mem::list_api::EXPORTS);
+        registry.register_functions(coreinit::mcp::EXPORTS);
+        registry.register_functions(coreinit::ipc_buf::EXPORTS);
+        registry.register_functions(coreinit::ios::EXPORTS);
+        registry.register_functions(coreinit::system_info::EXPORTS);
+        registry.register_functions(coreinit::im::EXPORTS);
+        registry.register_functions(coreinit::codegen::EXPORTS);
+        registry.register_functions(coreinit::memory_mapping::EXPORTS);
+        registry.register_functions(coreinit::osscreen::EXPORTS);
         registry.register_data(coreinit::DATA_EXPORTS);
         registry.register_functions(gx2::EXPORTS);
         registry.register_functions(gx2::command::EXPORTS);
@@ -133,10 +196,29 @@ impl CafeOs {
         registry.register_functions(zlib125::EXPORTS);
         registry.register_functions(process::EXPORTS);
         registry.register_functions(coreinit::fs::mutate::EXPORTS);
+        registry.register_functions(coreinit::fs::mutate::SAVE_OTHER_EXPORTS);
+        registry.register_functions(coreinit::fs::FSA_EXPORTS);
         registry.register_functions(nn::EXPORTS);
+        registry.register_functions(nn::act::EXPORTS);
         registry.register_functions(padscore::EXPORTS);
         registry.register_functions(aoc::EXPORTS);
+        registry.register_functions(avm::EXPORTS);
+        registry.register_functions(camera::EXPORTS);
+        registry.register_functions(erreula::EXPORTS);
+        registry.register_functions(nn_ac::EXPORTS);
+        registry.register_functions(nn_acp::EXPORTS);
+        registry.register_functions(nn_acp::meta_xml::EXPORTS);
+        registry.register_functions(nn_nfp::EXPORTS);
+        registry.register_functions(nfc::EXPORTS);
+        registry.register_functions(nn::fp::EXPORTS);
+        registry.register_functions(nn::boss::EXPORTS);
+        registry.register_functions(nn::olv::EXPORTS);
+        registry.register_functions(nn_nim::EXPORTS);
+        registry.register_functions(sysapp::EXPORTS);
+        registry.register_functions(small_libs::EXPORTS);
+        registry.register_functions(tcl::EXPORTS);
         registry.register_functions(sndcore2::EXPORTS);
+        registry.register_functions(sndcore2::MIX_EXPORTS);
         registry.register_functions(h264::EXPORTS);
         registry.register_functions(mic::EXPORTS);
         registry.register_functions(dmae::EXPORTS);
@@ -161,14 +243,28 @@ impl CafeOs {
             last_touch: (0, 0),
             console: Vec::new(),
             exit_code: None,
+            relaunch: false,
+            nfp: nn_nfp::NfpState::default(),
+            nfc: nfc::NfcState::default(),
+            fp: nn::fp::FpState::default(),
+            boss: nn::boss::BossState::default(),
+            act_parental_check: false,
+            code_invalidations: Vec::new(),
             frame_done: false,
             aoc: Vec::new(),
+            temp_id: None,
+            uds_workspace: None,
+            sl_accessor: None,
+            ndm: small_libs::NdmState::default(),
+            camera: camera::CameraState::default(),
+            erreula: erreula::ErrEulaState::default(),
             h264: h264::H264State::default(),
             mic: mic::MicState::default(),
             padscore: padscore::PadscoreState::default(),
             vpad: vpad::VpadState::default(),
             swkbd: swkbd::Swkbd::default(),
             title_id: 0,
+            sdk_version: STANDALONE_SDK_VERSION,
         }
     }
 
@@ -227,6 +323,13 @@ impl CafeOs {
 /// The core running guest callbacks (alarms, completions) when the cores run side by side.
 pub const CALLBACK_CORE: u32 = 1;
 
+/// SDK version Cemu reports for an RPX run without its title.
+pub const STANDALONE_SDK_VERSION: u32 = 999_999;
+
+const fn standalone_sdk_version() -> u32 {
+    STANDALONE_SDK_VERSION
+}
+
 impl CafeOs {
     /// Starts the next queued guest callback on `cpu`, if the core is free.
     ///
@@ -246,6 +349,10 @@ impl CafeOs {
         let stub =
             self.registry.function_stub(process::INTERNAL_LIBRARY, process::CALLBACK_RETURN.name);
         self.registry.commit(memory)?;
+        let sp = self.callbacks.stack_pointer();
+        for (at, value) in (sp + 8..).step_by(4).zip(self.callbacks.next_stack_args()) {
+            memory.write_u32(at, *value)?;
+        }
         Ok(self.callbacks.begin(cpu, stub))
     }
 
@@ -254,9 +361,17 @@ impl CafeOs {
         self.fire_gpu_interrupts();
         self.padscore_tick();
         self.vpad_tick();
+        self.camera_tick();
         let now = self.timebase.ticks_since_epoch();
         for call in self.coreinit.alarms.fire_due(now) {
             self.callbacks.push(call);
+        }
+        // Threads in `OSGetAlarmFromQueue` wake when their queue holds an alarm; the guest
+        // `head`/`tail` are written when the alarm is taken out.
+        for (queue, alarms) in &self.coreinit.alarms.queued {
+            if !alarms.is_empty() && self.coreinit.threads.alarm_queues_ready.insert(*queue) {
+                self.coreinit.threads.request(coreinit::thread::Reschedule::Priority);
+            }
         }
     }
 

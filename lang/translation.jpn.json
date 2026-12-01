@@ -236,5 +236,16 @@
   "packs.translating": "翻訳中...",
   "packs.translate_failed": "翻訳に失敗しました: {error}",
   "netplay.stream_quality": "2P に送る画面",
-  "netplay.stream_quality_hint": "ホストのテレビ画面と GamePad 画面をこの解像度に縮小して（GamePad は最大 1080p）、H.264 で送ります。\nグラフィックボードの動画エンコーダーを使うので軽く、遅延も小さくなります。\n相手の PC が再生できないときは JPEG で送ります。\n上限は 2K です。それより大きいと画面とボタンの遅延が増えるためです。"
+  "netplay.stream_quality_hint": "ホストのテレビ画面と GamePad 画面をこの解像度に縮小して（GamePad は最大 1080p）、H.264 で送ります。\nグラフィックボードの動画エンコーダーを使うので軽く、遅延も小さくなります。\n相手の PC が再生できないときは JPEG で送ります。\n上限は 2K です。それより大きいと画面とボタンの遅延が増えるためです。",
+  "menu.status_bar": "ステータスバー",
+  "status.item_state": "状態",
+  "status.item_fps": "FPS",
+  "status.item_speed": "速度",
+  "status.item_framegen": "フレーム生成",
+  "status.item_upscale": "アップスケール",
+  "status.item_mic": "マイク",
+  "status.item_title": "タイトル名",
+  "status.item_instructions": "実行命令数",
+  "status.item_netplay": "ネットプレイ",
+  "status.item_api": "グラフィックス API"
 }

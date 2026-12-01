@@ -16,7 +16,7 @@
 //!
 //! Carries out each command: set registers, draw, copy, signal. Terms such as HLE, JIT or
 //! shader are explained in `docs/guide/wiiu_term.md`.
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use wiiu_interrupt::{Interrupt, PendingInterrupts};
 use wiiu_memory::Memory;
@@ -111,13 +111,21 @@ impl CommandProcessor {
     }
 
     fn save_context(&mut self, ctx: &CpContext<'_>) {
-        if self.current_context != 0 {
-            let saved = SavedContext {
-                regs: self.regs.clone(),
-                color_targets: ctx.latte.color_targets,
-                depth_target: ctx.latte.depth_target,
-            };
-            self.contexts.insert(self.current_context, saved);
+        if self.current_context == 0 {
+            return;
+        }
+        // Copies into the context's buffer once it has one: no 256 KiB allocation per switch.
+        let (color_targets, depth_target) = (ctx.latte.color_targets, ctx.latte.depth_target);
+        match self.contexts.entry(self.current_context) {
+            Entry::Occupied(entry) => {
+                let saved = entry.into_mut();
+                saved.regs.clone_from(&self.regs);
+                saved.color_targets = color_targets;
+                saved.depth_target = depth_target;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(SavedContext { regs: self.regs.clone(), color_targets, depth_target });
+            }
         }
     }
 
@@ -136,7 +144,7 @@ impl CommandProcessor {
         self.save_context(ctx);
         self.current_context = *state;
         if let Some(saved) = self.contexts.get(state) {
-            self.regs = saved.regs.clone();
+            self.regs.clone_from(&saved.regs);
             ctx.latte.color_targets = saved.color_targets;
             ctx.latte.depth_target = saved.depth_target;
         }

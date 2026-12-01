@@ -254,7 +254,7 @@ mod clear_flag {
     pub const SET_STENCIL_REG: u32 = 8;
 }
 
-fn update_clear_regs(gx2: &mut Gx2State, depth: f32, stencil: u32, flags: u32) {
+fn update_clear_regs(gx2: &Gx2State, depth: f32, stencil: u32, flags: u32) {
     if flags & clear_flag::SET_DEPTH_REG != 0 {
         gx2.set_context(reg::DB_DEPTH_CLEAR, &[depth.to_bits()]);
     }
@@ -264,7 +264,7 @@ fn update_clear_regs(gx2: &mut Gx2State, depth: f32, stencil: u32, flags: u32) {
 }
 
 fn submit_clear(
-    gx2: &mut Gx2State,
+    gx2: &Gx2State,
     color: Option<([u32; opcode::SURFACE_WORDS], [f32; 4])>,
     depth: Option<([u32; opcode::SURFACE_WORDS], f32, u32, u32)>,
 ) {
@@ -312,7 +312,7 @@ fn gx2_clear_color(
         log::warn!("GX2ClearColor: surface is not a color buffer");
     }
     let words = view_descriptor(ctx, buffer)?;
-    submit_clear(&mut ctx.os.gx2, Some((words, [red, green, blue, alpha])), None);
+    submit_clear(&ctx.os.gx2, Some((words, [red, green, blue, alpha])), None);
     Ok(())
 }
 
@@ -329,11 +329,11 @@ fn gx2_clear_buffers_ex(
     stencil: u32,
     flags: u32,
 ) -> Result<(), HleError> {
-    update_clear_regs(&mut ctx.os.gx2, depth_value, stencil, flags);
+    update_clear_regs(&ctx.os.gx2, depth_value, stencil, flags);
     let color_words = view_descriptor(ctx, color)?;
     let depth_words = view_descriptor(ctx, depth)?;
     submit_clear(
-        &mut ctx.os.gx2,
+        &ctx.os.gx2,
         Some((color_words, [red, green, blue, alpha])),
         Some((depth_words, depth_value, stencil, flags)),
     );
@@ -348,9 +348,9 @@ fn gx2_clear_depth_stencil_ex(
     stencil: u32,
     flags: u32,
 ) -> Result<(), HleError> {
-    update_clear_regs(&mut ctx.os.gx2, value, stencil, flags);
+    update_clear_regs(&ctx.os.gx2, value, stencil, flags);
     let words = view_descriptor(ctx, depth)?;
-    submit_clear(&mut ctx.os.gx2, None, Some((words, value, stencil, flags)));
+    submit_clear(&ctx.os.gx2, None, Some((words, value, stencil, flags)));
     Ok(())
 }
 
@@ -397,7 +397,7 @@ fn gx2_copy_color_buffer_to_scan_buffer(
 }
 
 fn submit_copy(
-    ctx: &mut HleContext<'_>,
+    ctx: &HleContext<'_>,
     src: [u32; opcode::SURFACE_WORDS],
     dst: [u32; opcode::SURFACE_WORDS],
 ) {

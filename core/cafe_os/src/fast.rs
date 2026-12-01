@@ -98,6 +98,8 @@ const FUNCTIONS: [(&str, FastCall); 22] = [
 #[derive(Debug, Default, Clone)]
 pub struct FastCalls {
     by_index: Vec<Option<FastCall>>,
+    /// `OSYieldThread`, which the cores answer without the lock now and then.
+    yield_index: Option<u32>,
 }
 
 impl FastCalls {
@@ -111,7 +113,12 @@ impl FastCalls {
             }
             by_index[index] = Some(call);
         }
-        Self { by_index }
+        Self { by_index, yield_index: registry.function_index("coreinit", "OSYieldThread") }
+    }
+
+    #[inline]
+    pub const fn yield_index(&self) -> Option<u32> {
+        self.yield_index
     }
 
     #[inline]

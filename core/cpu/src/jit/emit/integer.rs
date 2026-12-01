@@ -143,7 +143,7 @@ impl Emit<'_, '_> {
             {
                 return Some(Flow::Fallback);
             }
-            O::Mullw if i.oe() => return Some(Flow::Fallback),
+            O::Mullw | O::Divw | O::Divwu if i.oe() => return Some(Flow::Fallback),
             O::Add => {
                 let a = self.gpr(ra);
                 let b = self.gpr(rb);
@@ -214,6 +214,13 @@ impl Emit<'_, '_> {
                 self.set_gpr(rd, value);
                 self.record(i, value);
             }
+            O::Divw | O::Divwu => {
+                let a = self.gpr(ra);
+                let b = self.gpr(rb);
+                let value = self.divide(a, b, op == O::Divw);
+                self.set_gpr(rd, value);
+                self.record(i, value);
+            }
             O::Cmp => {
                 let a = self.gpr(ra);
                 let b = self.gpr(rb);
@@ -229,6 +236,31 @@ impl Emit<'_, '_> {
         }
         Some(Flow::Next)
     }
+    /// `divw` (`signed`) or `divwu` of `a` by `b`, as the interpreter does it: what the
+    /// hardware leaves undefined (a zero divisor, `i32::MIN / -1`) gives 0, or -1 for a negative
+    /// signed dividend. Such a divisor is replaced by 1 first, so the host division cannot trap.
+    fn divide(&mut self, a: Value, b: Value, signed: bool) -> Value {
+        let zero = self.c32(0);
+        let one = self.c32(1);
+        let by_zero = self.b.ins().icmp(IntCC::Equal, b, zero);
+        if signed {
+            let min = self.c32(0x8000_0000);
+            let minus_one = self.c32(u32::MAX);
+            let dividend_min = self.b.ins().icmp(IntCC::Equal, a, min);
+            let divisor_minus_one = self.b.ins().icmp(IntCC::Equal, b, minus_one);
+            let overflow = self.b.ins().band(dividend_min, divisor_minus_one);
+            let undefined = self.b.ins().bor(by_zero, overflow);
+            let divisor = self.b.ins().select(undefined, one, b);
+            let quotient = self.b.ins().sdiv(a, divisor);
+            let sign = self.b.ins().sshr_imm_s(a, 31);
+            self.b.ins().select(undefined, sign, quotient)
+        } else {
+            let divisor = self.b.ins().select(by_zero, one, b);
+            let quotient = self.b.ins().udiv(a, divisor);
+            self.b.ins().select(by_zero, zero, quotient)
+        }
+    }
+
     /// [`Self::instruction`] for one group of opcodes. Logic and branches. `None` when `op` is not one
     /// of them.
     pub(super) fn logic_branch_op(&mut self, op: Opcode, i: Instr, pc: u32) -> Option<Flow> {

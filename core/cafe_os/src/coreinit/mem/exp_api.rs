@@ -19,6 +19,7 @@
 use wiiu_hle_macros::hle_export;
 use wiiu_memory::GuestPtr;
 
+use super::exp_heap::ExpHeap;
 use crate::hle::{HleContext, HleError};
 
 fn alloc(ctx: &mut HleContext<'_>, handle: Option<u32>, size: u32, align: i32) -> GuestPtr<u8> {
@@ -46,6 +47,17 @@ fn free(ctx: &mut HleContext<'_>, handle: Option<u32>, ptr: GuestPtr<u8>) {
     if !heap.is_some_and(|heap| heap.free(ptr.address())) {
         log::warn!("expanded heap {handle:x?}: freeing unknown block {:#010x}", ptr.address());
     }
+}
+
+/// Allocates from the default heap for an HLE library, as Cemu's `_weak_MEMAllocFromDefaultHeapEx`
+/// does with the default allocator. Returns 0 when the heap is full.
+pub(crate) fn default_heap_alloc(ctx: &mut HleContext<'_>, size: u32, align: i32) -> u32 {
+    alloc(ctx, None, size, align).address()
+}
+
+/// Gives back what [`default_heap_alloc`] gave.
+pub(crate) fn default_heap_free(ctx: &mut HleContext<'_>, address: u32) {
+    free(ctx, None, GuestPtr::new(address));
 }
 
 /// Target of the `MEMAllocFromDefaultHeapEx` function pointer.
@@ -104,6 +116,102 @@ fn mem_create_exp_heap_ex(
     Ok(handle)
 }
 
+#[hle_export(lib = "coreinit", name = "MEMSetAllocModeForExpHeap")]
+fn mem_set_alloc_mode_for_exp_heap(ctx: &mut HleContext<'_>, heap: u32, mode: u16) -> u16 {
+    ctx.os.coreinit.heaps.expanded_mut(heap).map_or(0, |h| h.set_mode(mode))
+}
+
+#[hle_export(lib = "coreinit", name = "MEMGetAllocModeForExpHeap")]
+fn mem_get_alloc_mode_for_exp_heap(ctx: &mut HleContext<'_>, heap: u32) -> u16 {
+    ctx.os.coreinit.heaps.expanded_mut(heap).map_or(0, |h| h.mode())
+}
+
+#[hle_export(lib = "coreinit", name = "MEMSetGroupIDForExpHeap")]
+fn mem_set_group_id_for_exp_heap(ctx: &mut HleContext<'_>, heap: u32, group: u16) -> u16 {
+    ctx.os.coreinit.heaps.expanded_mut(heap).map_or(0, |h| h.set_group(group))
+}
+
+#[hle_export(lib = "coreinit", name = "MEMGetGroupIDForExpHeap")]
+fn mem_get_group_id_for_exp_heap(ctx: &mut HleContext<'_>, heap: u32) -> u16 {
+    ctx.os.coreinit.heaps.expanded_mut(heap).map_or(0, |h| h.group())
+}
+
+/// Group id and direction of the allocation at `block`, in whichever heap holds it.
+fn block_info(ctx: &mut HleContext<'_>, block: u32) -> Option<(u16, bool)> {
+    let heaps = &mut ctx.os.coreinit.heaps;
+    let handle = heaps.find_containing(block)?;
+    heaps.expanded_mut(handle)?.block_info(block)
+}
+
+/// Cemu keeps the low byte of the group id in the block.
+#[hle_export(lib = "coreinit", name = "MEMGetGroupIDForMBlockExpHeap")]
+fn mem_get_group_id_for_m_block_exp_heap(ctx: &mut HleContext<'_>, block: u32) -> u16 {
+    block_info(ctx, block).map_or(0, |(group, _)| group & 0xFF)
+}
+
+/// 0: allocated from the bottom, 1: from the top.
+#[hle_export(lib = "coreinit", name = "MEMGetAllocDirForMBlockExpHeap")]
+fn mem_get_alloc_dir_for_m_block_exp_heap(ctx: &mut HleContext<'_>, block: u32) -> u16 {
+    block_info(ctx, block).map_or(0, |(_, top)| u16::from(top))
+}
+
+#[hle_export(lib = "coreinit", name = "MEMResizeForMBlockExpHeap")]
+fn mem_resize_for_m_block_exp_heap(
+    ctx: &mut HleContext<'_>,
+    heap: u32,
+    block: u32,
+    size: u32,
+) -> u32 {
+    ctx.os.coreinit.heaps.expanded_mut(heap).map_or(0, |h| h.resize(block, size))
+}
+
+/// Drops the free space at the top of the heap; returns the heap's new size from its handle,
+/// or 0 when the top is in use.
+#[hle_export(lib = "coreinit", name = "MEMAdjustExpHeap")]
+fn mem_adjust_exp_heap(ctx: &mut HleContext<'_>, heap: u32) -> Result<u32, HleError> {
+    let Some(end) = ctx.os.coreinit.heaps.expanded_mut(heap).and_then(ExpHeap::adjust) else {
+        return Ok(0);
+    };
+    ctx.memory.write_u32(heap + 0x1C, end)?;
+    Ok(end - heap)
+}
+
+#[hle_export(lib = "coreinit", name = "MEMCheckExpHeap")]
+fn mem_check_exp_heap(ctx: &mut HleContext<'_>, heap: u32, _options: u32) -> bool {
+    ctx.os.coreinit.heaps.expanded_mut(heap).is_some()
+}
+
+#[hle_export(lib = "coreinit", name = "MEMCheckForMBlockExpHeap")]
+fn mem_check_for_m_block_exp_heap(_ctx: &mut HleContext<'_>, _block: u32, _heap: u32) -> bool {
+    true
+}
+
+/// `MEMSetFillValForHeap(type, value)`: returns the old value.
+#[hle_export(lib = "coreinit", name = "MEMSetFillValForHeap")]
+fn mem_set_fill_val_for_heap(ctx: &mut HleContext<'_>, kind: u32, value: u32) -> u32 {
+    ctx.os
+        .coreinit
+        .heap_fill
+        .get_mut(kind as usize)
+        .map_or(0, |slot| std::mem::replace(slot, value))
+}
+
+#[hle_export(lib = "coreinit", name = "MEMGetFillValForHeap")]
+fn mem_get_fill_val_for_heap(ctx: &mut HleContext<'_>, kind: u32) -> u32 {
+    ctx.os.coreinit.heap_fill.get(kind as usize).copied().unwrap_or(0)
+}
+
+/// A heap header for memory the title manages itself: its area starts 0x40 in.
+#[hle_export(lib = "coreinit", name = "MEMCreateUserHeapHandle")]
+fn mem_create_user_heap_handle(
+    ctx: &mut HleContext<'_>,
+    start: u32,
+    size: u32,
+) -> Result<u32, HleError> {
+    super::write_header(ctx.memory, start, super::magic::USER, 0x40, start + size)?;
+    Ok(start)
+}
+
 #[hle_export(lib = "coreinit", name = "MEMDestroyExpHeap")]
 fn mem_destroy_exp_heap(ctx: &mut HleContext<'_>, heap: u32) -> u32 {
     ctx.os.coreinit.heaps.destroy(heap).map_or(0, |_| heap)
@@ -146,6 +254,27 @@ fn mem_get_size_for_mblock_exp_heap(ctx: &mut HleContext<'_>, block: GuestPtr<u8
         .and_then(|handle| heaps.expanded_mut(handle))
         .and_then(|heap| heap.allocation_size(block.address()))
         .unwrap_or(0)
+}
+
+/// Calls `visitor(block, heap, user)` for every allocated block, in address order. Cemu
+/// calls the visitor inline; here the calls are queued and run as soon as this returns,
+/// before the caller's next instruction, which the caller cannot tell apart.
+#[hle_export(lib = "coreinit", name = "MEMVisitAllocatedForExpHeap")]
+fn mem_visit_allocated_for_exp_heap(ctx: &mut HleContext<'_>, heap: u32, visitor: u32, user: u32) {
+    if visitor == 0 {
+        return;
+    }
+    let Some(blocks) =
+        ctx.os.coreinit.heaps.expanded_mut(heap).map(|h| h.allocations().collect::<Vec<_>>())
+    else {
+        return;
+    };
+    for block in blocks {
+        ctx.os.callbacks.push(crate::hle::callback::GuestCall {
+            function: visitor,
+            args: vec![block, heap, user],
+        });
+    }
 }
 
 #[cfg(test)]

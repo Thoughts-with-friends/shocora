@@ -249,6 +249,12 @@ fn fs_get_free_space_size(
 }
 
 pub const EXPORTS: &[HleExport] = &[
+    FS_TRUNCATE_FILE_ASYNC,
+    FS_GET_FREE_SPACE_SIZE_ASYNC,
+    FS_FLUSH_QUOTA,
+    FS_FLUSH_QUOTA_ASYNC,
+    FS_BIND_MOUNT,
+    FS_GET_MOUNT_SOURCE_NEXT,
     FS_REMOVE,
     FS_REMOVE_ASYNC,
     FS_RENAME,
@@ -292,7 +298,7 @@ pub const EXPORTS: &[HleExport] = &[
 // ---- nn_save ---------------------------------------------------------------
 
 /// Free space reported to titles (they refuse to save when it looks full).
-const FREE_SPACE: u64 = 0x4000_0000;
+pub(super) const FREE_SPACE: u64 = 0x4000_0000;
 /// `persistent id` of the only account; 0xFF selects the shared `common` folder.
 const COMMON_SLOT: u8 = 0xFF;
 /// Persistent id of account slot 1, as `nn_act` reports it.
@@ -464,3 +470,10 @@ mod tests;
 mod save_async;
 #[allow(unused_imports)]
 pub(crate) use save_async::*;
+
+mod more_async;
+#[allow(unused_imports)]
+pub(crate) use more_async::*;
+
+mod save_other;
+pub use save_other::SAVE_OTHER_EXPORTS;

@@ -91,6 +91,9 @@ pub struct RunningTasks {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct MpState {
     running: HashMap<u32, RunningTasks>,
+    /// Deadline (ticks since boot) of each thread in `MPWaitTaskQWithTimeout`.
+    #[serde(default)]
+    wait_deadlines: HashMap<u32, u64>,
 }
 
 #[hle_export(lib = "coreinit", name = "MPInitTask")]
@@ -247,6 +250,23 @@ fn mp_deque_tasks(
     Ok(taken)
 }
 
+/// Takes the next task of a running queue, or 0.
+#[hle_export(lib = "coreinit", name = "MPDequeTask")]
+fn mp_deque_task(ctx: &mut HleContext<'_>, address: u32) -> Result<u32, HleError> {
+    if ctx.memory.read_u32(address + queue::STATE)? != queue_state::RUN {
+        return Ok(0);
+    }
+    let next = ctx.memory.read_u32(address + queue::NEXT + SLOT)?;
+    let end = ctx.memory.read_u32(address + queue::END + SLOT)?;
+    if next == end {
+        return Ok(0);
+    }
+    let tasks = ctx.memory.read_u32(address + queue::TASKS)?;
+    let task = ctx.memory.read_u32(tasks + 4 * next)?;
+    ctx.memory.write_u32(address + queue::NEXT + SLOT, next + 1)?;
+    Ok(task)
+}
+
 #[hle_export(lib = "coreinit", name = "MPStartTaskQ")]
 fn mp_start_task_q(ctx: &mut HleContext<'_>, address: u32) -> Result<bool, HleError> {
     let state = ctx.memory.read_u32(address + queue::STATE)?;
@@ -297,6 +317,54 @@ fn mp_wait_task_q(ctx: &mut HleContext<'_>, address: u32, mask: u32) -> Result<b
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Cemu's wait: RUN or DONE satisfy a wait for both, STOP or DONE likewise.
+fn task_q_state_reached(state: u32, wanted: u32) -> bool {
+    let (mut run, mut stop, mut done) = (
+        wanted & queue_state::RUN != 0,
+        wanted & queue_state::STOP != 0,
+        wanted & queue_state::DONE != 0,
+    );
+    if run && state & queue_state::RUN != 0 {
+        (run, done) = (false, false);
+    }
+    if stop && state & queue_state::STOP != 0 {
+        (stop, done) = (false, false);
+    }
+    if done && state & queue_state::DONE != 0 {
+        (done, run) = (false, false);
+    }
+    !(run || stop || done)
+}
+
+/// [`mp_wait_task_q`] that gives up after `timeout` nanoseconds.
+#[hle_export(lib = "coreinit", name = "MPWaitTaskQWithTimeout")]
+fn mp_wait_task_q_with_timeout(
+    ctx: &mut HleContext<'_>,
+    address: u32,
+    wanted: u32,
+    timeout: i64,
+) -> Result<bool, HleError> {
+    let thread = ctx.os.coreinit.threads.current;
+    let state = ctx.memory.read_u32(address + queue::STATE)?;
+    if task_q_state_reached(state, wanted) {
+        ctx.os.coreinit.mp.wait_deadlines.remove(&thread);
+        return Ok(true);
+    }
+    let now = ctx.os.timebase.ticks_since_boot();
+    let deadline = *ctx.os.coreinit.mp.wait_deadlines.entry(thread).or_insert_with(|| {
+        let ticks = i128::from(timeout.max(0)) * i128::from(wiiu_peripherals::timebase::FREQUENCY)
+            / 1_000_000_000;
+        now.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+    });
+    if now >= deadline {
+        ctx.os.coreinit.mp.wait_deadlines.remove(&thread);
+        return Ok(false);
+    }
+    ctx.cpu.pc = ctx.cpu.pc.wrapping_sub(4);
+    ctx.os.coreinit.threads.request(super::thread::Reschedule::Yield);
+    Ok(false)
 }
 
 fn return_stub(ctx: &mut HleContext<'_>) -> Result<u32, HleError> {

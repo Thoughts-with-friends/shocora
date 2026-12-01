@@ -22,6 +22,7 @@
 //! or shader are explained in `docs/guide/wiiu_term.md`.
 
 use super::*;
+use crate::gx2::Gx2State;
 
 #[hle_export(lib = "gx2", name = "GX2SetPixelShader")]
 pub(super) fn gx2_set_pixel_shader(ctx: &mut HleContext<'_>, shader: u32) -> Result<(), HleError> {
@@ -241,7 +242,18 @@ pub(super) fn set_texture(
     unit_base: u32,
     unit: u32,
 ) -> Result<(), HleError> {
-    let surface = Gx2Surface::read(ctx.memory, tex)?;
+    emit_texture(&mut ctx.os.gx2, ctx.memory, tex, unit_base, unit)
+}
+
+/// `SET_RESOURCE` binding texture `tex` to `unit` of the stage at `unit_base`.
+pub(crate) fn emit_texture(
+    gx2: &mut impl Emit,
+    memory: &wiiu_memory::Memory,
+    tex: u32,
+    unit_base: u32,
+    unit: u32,
+) -> Result<(), HleError> {
+    let surface = Gx2Surface::read(memory, tex)?;
     let mut image = surface.image;
     let mut mip = if surface.mip_ptr == 0 { image } else { surface.mip_ptr };
     if addrlib::tile_mode::is_macro_tiled(surface.tile_mode) {
@@ -253,9 +265,9 @@ pub(super) fn set_texture(
             mip ^= surface.swizzle & 0xFFFF;
         }
     }
-    let read = |i: u32| ctx.memory.read_u32(tex + texture::WORD0 + 4 * i);
+    let read = |i: u32| memory.read_u32(tex + texture::WORD0 + 4 * i);
     let (word0, word1, word4, word5, word6) = (read(0)?, read(1)?, read(2)?, read(3)?, read(4)?);
-    ctx.os.gx2.emit(
+    gx2.emit(
         opcode::SET_RESOURCE,
         &[
             unit_base + unit * 7,
@@ -303,9 +315,19 @@ pub(super) fn set_sampler(
     sampler: u32,
     index: u32,
 ) -> Result<(), HleError> {
-    let read = |i: u32| ctx.memory.read_u32(sampler + 4 * i);
+    emit_sampler(&mut ctx.os.gx2, ctx.memory, sampler, index)
+}
+
+/// `SET_SAMPLER` for sampler slot `index`.
+pub(crate) fn emit_sampler(
+    gx2: &mut impl Emit,
+    memory: &wiiu_memory::Memory,
+    sampler: u32,
+    index: u32,
+) -> Result<(), HleError> {
+    let read = |i: u32| memory.read_u32(sampler + 4 * i);
     let words = [index * 3, read(0)?, read(1)?, read(2)?];
-    ctx.os.gx2.emit(opcode::SET_SAMPLER, &words);
+    gx2.emit(opcode::SET_SAMPLER, &words);
     Ok(())
 }
 

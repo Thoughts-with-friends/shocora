@@ -159,12 +159,22 @@ impl Fsa {
     /// # Errors
     /// Fails for unknown handles or host I/O errors.
     pub fn read_file(&mut self, handle: u32, len: usize) -> Result<Vec<u8>, FsaError> {
-        let file = self.files.get_mut(&handle).ok_or(FsaError::InvalidHandle)?;
         let mut buf = vec![0; len];
-        let read = self.vfs.read_at(&file.path, file.position, &mut buf)?;
+        let read = self.read_file_into(handle, &mut buf)?;
         buf.truncate(read);
-        file.position += read as u64;
         Ok(buf)
+    }
+
+    /// Reads up to `buf.len()` bytes at the file position into `buf`, with no buffer of its
+    /// own: the caller's (guest memory) takes them. Returns the bytes read.
+    ///
+    /// # Errors
+    /// Fails for unknown handles or host I/O errors.
+    pub fn read_file_into(&mut self, handle: u32, buf: &mut [u8]) -> Result<usize, FsaError> {
+        let file = self.files.get_mut(&handle).ok_or(FsaError::InvalidHandle)?;
+        let read = self.vfs.read_at(&file.path, file.position, buf)?;
+        file.position += read as u64;
+        Ok(read)
     }
 
     /// Writes at the file position.

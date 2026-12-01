@@ -22,6 +22,16 @@ use wiiu_memory::GuestPtr;
 use super::frm_heap::FreeMode;
 use crate::hle::{HleContext, HleError};
 
+#[hle_export(lib = "coreinit", name = "MEMiGetFreeStartForFrmHeap")]
+fn mem_i_get_free_start_for_frm_heap(ctx: &mut HleContext<'_>, heap: u32) -> u32 {
+    ctx.os.coreinit.heaps.frame_mut(heap).map_or(0, |h| h.free_range().0)
+}
+
+#[hle_export(lib = "coreinit", name = "MEMiGetFreeEndForFrmHeap")]
+fn mem_i_get_free_end_for_frm_heap(ctx: &mut HleContext<'_>, heap: u32) -> u32 {
+    ctx.os.coreinit.heaps.frame_mut(heap).map_or(0, |h| h.free_range().1)
+}
+
 #[hle_export(lib = "coreinit", name = "MEMCreateFrmHeapEx")]
 fn mem_create_frm_heap_ex(
     ctx: &mut HleContext<'_>,

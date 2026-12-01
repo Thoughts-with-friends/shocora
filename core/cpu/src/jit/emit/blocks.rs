@@ -24,11 +24,13 @@ use super::*;
 
 /// Instructions after which the rest of the region must not run natively:
 /// the interpreter may have redirected `pc`.
+///
+/// An HLE call is not one: the region stops there only when the call goes out to the caller
+/// of [`Jit::run`](super::Jit::run). One the bus answers at once
+/// ([`Bus::hle_call`](crate::Bus::hle_call)) leaves `pc` alone, and the code after it (the
+/// stub's `blr`) runs on natively.
 pub(super) const fn ends_block_after_fallback(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::HleCall | Opcode::Sc | Opcode::Rfi | Opcode::Invalid | Opcode::Tw | Opcode::Twi
-    )
+    matches!(op, Opcode::Sc | Opcode::Rfi | Opcode::Invalid | Opcode::Tw | Opcode::Twi)
 }
 
 impl Job {
@@ -307,6 +309,7 @@ impl Worker {
                 leader_of,
                 edges: Vec::new(),
                 stubs: Vec::new(),
+                upward: vec![0; job.leaders.len()],
             };
             let mut open = false;
             for (index, &(address, op, i)) in job.instructions.iter().enumerate() {
@@ -363,20 +366,35 @@ impl Worker {
             // Three instructions per run tell the hot regions, the ones worth optimizing,
             // from the many that run a few times only.
             emit.count_run();
-            emit.reload(emit.touched);
             let offset = offset_of!(HelperContext, remaining) as i32;
             let left = emit.b.ins().load(I64, flags(), helper_context, offset);
             emit.b.def_var(remaining, left);
-            let first = emit.leaders[emit.leader_of[&job.pc]];
+            let live = emit.live_in();
+            let first = emit.leader_of[&job.pc];
             if job.entries.len() == 1 {
-                emit.b.ins().jump(first, &[]);
+                emit.reload(live[first]);
+                let block = emit.leaders[first];
+                emit.b.ins().jump(block, &[]);
             } else {
+                // Each entry loads what its own leader needs.
                 let pc = emit.load_state(offset_of!(CpuState, pc) as i32);
+                let landing = |emit: &mut Emit<'_, '_>| emit.b.create_block();
+                let default = landing(&mut emit);
+                let mut landings = vec![(default, first)];
                 let mut switch = Switch::new();
                 for entry in &job.entries[1..] {
-                    switch.set_entry(u128::from(*entry), emit.leaders[emit.leader_of[entry]]);
+                    let block = landing(&mut emit);
+                    switch.set_entry(u128::from(*entry), block);
+                    landings.push((block, emit.leader_of[entry]));
                 }
-                switch.emit(emit.b, pc, first);
+                switch.emit(emit.b, pc, default);
+                for (block, leader) in landings {
+                    emit.b.switch_to_block(block);
+                    emit.b.seal_block(block);
+                    emit.reload(live[leader]);
+                    let target = emit.leaders[leader];
+                    emit.b.ins().jump(target, &[]);
+                }
             }
             b.seal_all_blocks();
             b.finalize(self.isa.frontend_config());

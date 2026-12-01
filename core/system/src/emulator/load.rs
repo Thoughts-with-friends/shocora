@@ -35,6 +35,8 @@ use crate::EmuError;
 
 /// Content of the system title with the console's language and country lists.
 const LANGUAGE_DATA_DIR: &str = "/vol/storage_mlc01/sys/title/0005001b/1005c000/content";
+/// Where `nn_boss` keeps downloaded SpotPass data.
+const BOSS_STORAGE_DIR: &str = "/vol/storage_mlc01/usr/boss";
 
 /// Codes of the languages, by the console's language setting.
 const LANGUAGES: [&str; 12] =

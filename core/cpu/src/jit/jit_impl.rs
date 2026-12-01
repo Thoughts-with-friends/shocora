@@ -197,6 +197,11 @@ impl JitState {
     }
 
     /// Hands the code of a finished translation to the module.
+    ///
+    /// Profiling aid: with `SHOCORA_JIT_MAP=<file>`, each installed translation is appended to
+    /// the file as `host-address size guest-pc tier code-offset` (hex), to attribute samples
+    /// of a host profiler to guest code. Optimized translations also append their machine code
+    /// to `<file>.code`, at `code-offset`.
     pub(super) fn define(&mut self, translated: &Translated) -> Option<FuncId> {
         self.compile_nanos += translated.nanos;
         if translated.generation != self.generation {
@@ -234,9 +239,10 @@ impl JitState {
             log::error!("JIT: cannot make code executable: {error}");
             return;
         }
-        for (id, Translated { pc, entries, range, optimized, .. }) in defined {
+        for (id, Translated { pc, entries, range, optimized, code: bytes, .. }) in defined {
             let module = if optimized { &self.module } else { &self.quick };
             let code = module.get_finalized_function(id);
+            note_code_map(code, bytes.as_ref().map_or(0, Vec::len), pc, optimized);
             // A return address that already has code keeps it, unless this is optimized code.
             for &entry in &entries {
                 if entry == pc || optimized || self.lookup(entry).is_none() {
@@ -375,5 +381,40 @@ impl JitState {
                 return;
             }
         }
+    }
+}
+
+/// Appends a translation to the `SHOCORA_JIT_MAP` file, if one was asked for (see
+/// [`JitState::define`]). The machine code of optimized translations goes to `<file>.code`.
+fn note_code_map(code: *const u8, size: usize, pc: u32, optimized: bool) {
+    use std::io::Write;
+    struct Files {
+        map: std::io::BufWriter<std::fs::File>,
+        code: Option<std::fs::File>,
+        written: u64,
+    }
+    static FILES: std::sync::OnceLock<Option<Mutex<Files>>> = std::sync::OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let path = std::env::var_os("SHOCORA_JIT_MAP")?;
+        let map = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
+        let mut code_path = path;
+        code_path.push(".code");
+        let code = std::fs::File::create(code_path).ok();
+        Some(Mutex::new(Files { map, code, written: 0 }))
+    });
+    if let Some(files) = files {
+        let files = &mut *files.lock().unwrap_or_else(PoisonError::into_inner);
+        let tier = if optimized { "opt" } else { "quick" };
+        let offset = files.written;
+        if optimized && let Some(out) = files.code.as_mut() {
+            // SAFETY: `code` starts the `size` bytes of finalized code the module just made;
+            // they stay mapped, and readable, as long as the JIT keeps the translation.
+            let bytes = unsafe { std::slice::from_raw_parts(code, size) };
+            if out.write_all(bytes).is_ok() {
+                files.written += size as u64;
+            }
+        }
+        let _ = writeln!(files.map, "{:x} {size:x} {pc:08x} {tier} {offset:x}", code as usize);
+        let _ = files.map.flush();
     }
 }

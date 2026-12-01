@@ -148,6 +148,8 @@ unsafe extern "C" fn interpret_one<B: Bus>(
     let bus = unsafe { &mut *context.bus.cast::<B>() };
     match step(state, bus) {
         Ok(StepEvent::Continue) => 0,
+        // Answered without leaving the translated code, which goes on after the call.
+        Ok(StepEvent::HleCall(index)) if bus.hle_call(state, index) => 0,
         other => {
             context.result = Some(other);
             1

@@ -140,7 +140,7 @@ fn call_entry(ctx: &mut HleContext<'_>, index: u32) -> HleResult {
         return function(ctx);
     }
     // Titles call some missing functions millions of times: only the first call looks
-    // the entry up (cloning its names), the others just return 0.
+    // the entry up, the others just return 0.
     if !ctx.os.registry.contains(index) {
         return Err(HleError::Fatal(format!("bad HLE index {index}")));
     }

@@ -48,7 +48,7 @@ const fn alpha_test(enable: u32, function: u32, reference: f32) -> [u32; 2] {
     [(function & 7) | ((enable & 1) << 3), reference.to_bits()]
 }
 
-fn set_alpha_test_words(gx2: &mut Gx2State, words: [u32; 2]) {
+fn set_alpha_test_words(gx2: &Gx2State, words: [u32; 2]) {
     gx2.set_context(reg::SX_ALPHA_TEST_CONTROL, &[words[0]]);
     gx2.set_context(reg::SX_ALPHA_REF, &[words[1]]);
 }
@@ -67,13 +67,13 @@ fn gx2_init_alpha_test_reg(
 #[hle_export(lib = "gx2", name = "GX2SetAlphaTestReg")]
 fn gx2_set_alpha_test_reg(ctx: &mut HleContext<'_>, source: u32) -> Result<(), HleError> {
     let words = load::<2>(ctx, source)?;
-    set_alpha_test_words(&mut ctx.os.gx2, words);
+    set_alpha_test_words(&ctx.os.gx2, words);
     Ok(())
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetAlphaTest")]
 fn gx2_set_alpha_test(ctx: &mut HleContext<'_>, enable: u32, function: u32, reference: f32) {
-    set_alpha_test_words(&mut ctx.os.gx2, alpha_test(enable, function, reference));
+    set_alpha_test_words(&ctx.os.gx2, alpha_test(enable, function, reference));
 }
 
 /// `SPECIAL_OP` 0 is normal rendering, 2 (`DISABLE`) keeps the color buffers untouched.
@@ -231,7 +231,7 @@ fn polygon_offset(
     ]
 }
 
-fn set_polygon_offset_words(gx2: &mut Gx2State, words: [u32; 5]) {
+fn set_polygon_offset_words(gx2: &Gx2State, words: [u32; 5]) {
     gx2.set_context(reg::PA_SU_POLY_OFFSET_FRONT_SCALE, &words[..4]);
     gx2.set_context(reg::PA_SU_POLY_OFFSET_CLAMP, &words[4..]);
 }
@@ -252,7 +252,7 @@ fn gx2_init_polygon_offset_reg(
 #[hle_export(lib = "gx2", name = "GX2SetPolygonOffsetReg")]
 fn gx2_set_polygon_offset_reg(ctx: &mut HleContext<'_>, source: u32) -> Result<(), HleError> {
     let words = load::<5>(ctx, source)?;
-    set_polygon_offset_words(&mut ctx.os.gx2, words);
+    set_polygon_offset_words(&ctx.os.gx2, words);
     Ok(())
 }
 
@@ -266,13 +266,13 @@ fn gx2_set_polygon_offset(
     clamp: f32,
 ) {
     set_polygon_offset_words(
-        &mut ctx.os.gx2,
+        &ctx.os.gx2,
         polygon_offset(front_offset, front_scale, back_offset, back_scale, clamp),
     );
 }
 
 /// `PA_CL_CLIP_CNTL`: DX linear attribute clipping is always on.
-fn set_clip_control(gx2: &mut Gx2State, rasterizer: u32, z_clip: u32, half_z: u32) {
+fn set_clip_control(gx2: &Gx2State, rasterizer: u32, z_clip: u32, half_z: u32) {
     let mut word = 1 << 24;
     if z_clip == 0 {
         word |= (1 << 26) | (1 << 27);
@@ -288,7 +288,7 @@ fn set_clip_control(gx2: &mut Gx2State, rasterizer: u32, z_clip: u32, half_z: u3
 
 #[hle_export(lib = "gx2", name = "GX2SetRasterizerClipControl")]
 fn gx2_set_rasterizer_clip_control(ctx: &mut HleContext<'_>, rasterizer: u32, z_clip: u32) {
-    set_clip_control(&mut ctx.os.gx2, rasterizer, z_clip, 0);
+    set_clip_control(&ctx.os.gx2, rasterizer, z_clip, 0);
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetRasterizerClipControlHalfZ")]
@@ -298,7 +298,7 @@ fn gx2_set_rasterizer_clip_control_half_z(
     z_clip: u32,
     half_z: u32,
 ) {
-    set_clip_control(&mut ctx.os.gx2, rasterizer, z_clip, half_z);
+    set_clip_control(&ctx.os.gx2, rasterizer, z_clip, half_z);
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetRasterizerClipControlEx")]
@@ -308,7 +308,7 @@ fn gx2_set_rasterizer_clip_control_ex(
     z_clip: u32,
     half_z: u32,
 ) {
-    set_clip_control(&mut ctx.os.gx2, rasterizer, z_clip, half_z);
+    set_clip_control(&ctx.os.gx2, rasterizer, z_clip, half_z);
 }
 
 // ---- Viewport and scissor --------------------------------------------------

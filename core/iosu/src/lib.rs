@@ -42,6 +42,18 @@ pub enum DeviceKind {
     Acp,
     /// Accounts.
     Act,
+    /// SpotPass downloads.
+    Boss,
+    /// Friends.
+    Fpd,
+    /// Title updates.
+    Nim,
+    /// Optical disc drive.
+    Odm,
+    /// Network sockets.
+    Socket,
+    /// GamePad NFC reader.
+    CcrNfc,
 }
 
 impl DeviceKind {
@@ -51,6 +63,12 @@ impl DeviceKind {
             "/dev/mcp" => Self::Mcp,
             "/dev/acp_main" => Self::Acp,
             "/dev/act" => Self::Act,
+            "/dev/boss" => Self::Boss,
+            "/dev/fpd" => Self::Fpd,
+            "/dev/nim" => Self::Nim,
+            "/dev/odm" => Self::Odm,
+            "/dev/socket" => Self::Socket,
+            "/dev/ccr_nfc" => Self::CcrNfc,
             _ => return None,
         })
     }

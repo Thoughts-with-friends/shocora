@@ -150,6 +150,17 @@ impl HleRegistry {
         }
     }
 
+    /// Entries, implemented or not: every HLE index is below this.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether `index` names an entry, implemented or not.
     #[inline]
     pub fn contains(&self, index: u32) -> bool {
@@ -157,8 +168,8 @@ impl HleRegistry {
     }
 
     #[inline]
-    pub fn entry(&self, index: u32) -> Option<Entry> {
-        self.entries.get(index as usize).cloned()
+    pub fn entry(&self, index: u32) -> Option<&Entry> {
+        self.entries.get(index as usize)
     }
 
     /// `SHOCORA_TRACE_HLE` lists comma-separated export names to log every call of.
@@ -346,6 +357,18 @@ impl HleRegistry {
             self.libraries.len() - 1
         });
         0x4C49_0000 | index as u32
+    }
+
+    /// Whether `library` is one of the HLE libraries (all of them are always loaded), or one
+    /// the title acquired already.
+    pub fn knows_library(&self, library: &str) -> bool {
+        let name = key(library, "").0;
+        self.libraries.contains(&name) || self.functions.keys().any(|(lib, _)| *lib == name)
+    }
+
+    /// Libraries with a handle, in the order they got it.
+    pub fn loaded_libraries(&self) -> &[String] {
+        &self.libraries
     }
 
     /// Library name for a handle from [`Self::library_handle`].

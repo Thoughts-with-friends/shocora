@@ -204,6 +204,51 @@ fn calls_return_into_a_looping_region() {
     assert_same_as_interpreter(&program, |_, _| {});
 }
 
+/// Intent: `divw`/`divwu` translate to the interpreter's results, the undefined cases included.
+/// Pass: registers and CR match after ordinary, zero-divisor and `i32::MIN / -1` divisions.
+#[test]
+fn divisions_match_the_interpreter() {
+    let program = [
+        li(3, 100),
+        li(4, 7),
+        x(31, 5, 3, 4, 491, false), // divw r5, r3, r4
+        li(6, -100),
+        x(31, 7, 6, 4, 491, true), // divw. r7, r6, r4
+        li(8, 0),
+        x(31, 9, 3, 8, 491, false), // divw r9, r3, r8 (by zero)
+        x(31, 10, 6, 8, 491, true), // divw. r10, r6, r8 (by zero, negative)
+        d(15, 11, 0, 0x8000),       // lis r11, 0x8000
+        li(12, -1),
+        x(31, 13, 11, 12, 491, true),  // divw. r13, r11, r12 (overflows)
+        x(31, 14, 6, 4, 459, false),   // divwu r14, r6, r4
+        x(31, 15, 3, 8, 459, true),    // divwu. r15, r3, r8 (by zero)
+        x(31, 16, 11, 12, 459, false), // divwu r16, r11, r12
+        encode_hle_call(4),
+        INSTR_BLR,
+    ];
+    assert_same_as_interpreter(&program, |_, _| {});
+}
+
+/// Intent: a region loads, at its entry, a register that only one way writes, since the exit
+/// after the two ways meet writes it back either way.
+/// Pass: the way that skips the write leaves the register as it was, not zero.
+#[test]
+fn a_register_written_on_one_way_only_keeps_its_value_on_the_other() {
+    let program = [
+        li(3, 0),
+        d(11, 0, 3, 0), // cmpwi r3, 0
+        0x4182_0008,    // beq +8 (taken)
+        li(5, 7),       // skipped
+        d(14, 6, 6, 1), // addi r6, r6, 1
+        encode_hle_call(5),
+        INSTR_BLR,
+    ];
+    assert_same_as_interpreter(&program, |_, state| {
+        state.gpr[5] = 0x1234_5678;
+        state.gpr[6] = 10;
+    });
+}
+
 #[test]
 fn the_first_program_matches_the_interpreter_as_a_region() {
     assert_same_as_interpreter(&program(), |bus, _| {

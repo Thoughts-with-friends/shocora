@@ -56,6 +56,37 @@ impl StreamOutput {
 }
 
 /// Where a draw's copy of a surface goes (its own target, or a volume made as 2D).
+/// The view a draw samples of a feedback copy of a surface with `layers` layers.
+fn feedback_view(
+    copy: &wgpu::Texture,
+    bound: &BoundTexture,
+    dim: TextureDim,
+    layers: u32,
+) -> wgpu::TextureView {
+    let aspect = if bound.key.format.has_stencil() {
+        wgpu::TextureAspect::DepthOnly
+    } else {
+        wgpu::TextureAspect::All
+    };
+    match dim {
+        TextureDim::D2Array => {
+            let base = bound.base_layer.min(layers - 1);
+            copy.create_view(&wgpu::TextureViewDescriptor {
+                aspect,
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer: base,
+                array_layer_count: Some(bound.layer_count.min(layers - base).max(1)),
+                ..Default::default()
+            })
+        }
+        _ => copy.create_view(&wgpu::TextureViewDescriptor {
+            aspect,
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        }),
+    }
+}
+
 fn feedback_texture(
     device: &wgpu::Device,
     source: &wgpu::Texture,
@@ -94,6 +125,8 @@ pub(super) struct FeedbackSync {
     first_layer: u32,
     layers: u32,
     dirty: Option<[u32; 4]>,
+    /// A draw that did not read the surface changed it since the copy.
+    changed_by_other: bool,
 }
 
 /// What a draw samples of what it draws to.
@@ -163,7 +196,6 @@ impl LatteRenderer {
         {
             return None;
         }
-        self.end_pass();
         // The level the draw samples, as a texture of its own: titles copy one slice of an
         // array into another this way (Breath of the Wild's terrain height maps), and a
         // dummy in its place filled their tiles with zeros.
@@ -190,6 +222,17 @@ impl LatteRenderer {
                 && sync.first_layer == first_layer
                 && sync.layers == copied
         });
+        // A run of draws reading their own target keeps the copy it started with.
+        if self.fast_feedback
+            && let Some(sync) = synced
+            && !sync.changed_by_other
+            && let Some(copy) = self.feedback_copies.get(&bound.key)
+        {
+            self.counters.feedback_no_copy += 1;
+            let copy = copy.clone();
+            return Some(feedback_view(&copy, bound, dim, layers));
+        }
+        self.end_pass();
         // Depth and stencil can only be copied whole.
         let partial = !wgpu_format(bound.key.format).is_depth_stencil_format();
         let region = match synced {
@@ -205,7 +248,14 @@ impl LatteRenderer {
         };
         self.feedback_sync.insert(
             bound.key,
-            FeedbackSync { surface_id, level, first_layer, layers: copied, dirty: None },
+            FeedbackSync {
+                surface_id,
+                level,
+                first_layer,
+                layers: copied,
+                dirty: None,
+                changed_by_other: false,
+            },
         );
         let device = self.device.clone();
         let copy = self
@@ -235,29 +285,7 @@ impl LatteRenderer {
                 wgpu::Extent3d { width, height, depth_or_array_layers: copied },
             );
         }
-        let aspect = if bound.key.format.has_stencil() {
-            wgpu::TextureAspect::DepthOnly
-        } else {
-            wgpu::TextureAspect::All
-        };
-        let view = match dim {
-            TextureDim::D2Array => {
-                let base = bound.base_layer.min(layers - 1);
-                target.create_view(&wgpu::TextureViewDescriptor {
-                    aspect,
-                    dimension: Some(wgpu::TextureViewDimension::D2Array),
-                    base_array_layer: base,
-                    array_layer_count: Some(bound.layer_count.min(layers - base).max(1)),
-                    ..Default::default()
-                })
-            }
-            _ => target.create_view(&wgpu::TextureViewDescriptor {
-                aspect,
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                ..Default::default()
-            }),
-        };
-        Some(view)
+        Some(feedback_view(&target, bound, dim, layers))
     }
 
     /// A volume sampled as 3D whose surface was made as a 2D array (drawn slice by slice,
@@ -308,6 +336,34 @@ impl LatteRenderer {
             (Conflict::None, _) => 3,
         };
         self.counters.feedback[kind] += 1;
+        if kind == 1 || kind == 2 {
+            let slice = draw
+                .color_targets
+                .iter()
+                .flatten()
+                .chain(draw.depth_target.iter())
+                .find(|(key, _)| *key == bound.key)
+                .map_or(0, |(_, slice)| *slice);
+            let pattern = format!(
+                "{:#010x} {}x{}x{} {:?} {:?} level {}+{} layers {}+{} {}",
+                bound.key.address,
+                bound.key.width,
+                bound.key.height,
+                bound.key.layers,
+                bound.key.format,
+                bound.dim,
+                bound.base_level,
+                bound.level_count,
+                bound.base_layer,
+                bound.layer_count,
+                if bound.dim == TextureDim::D2 && bound.base_layer == slice {
+                    "same slice"
+                } else {
+                    ""
+                },
+            );
+            *self.counters.patterns.entry(pattern).or_insert(0) += 1;
+        }
         if kind == 2
             && let Some((slot, Some((key, slice)))) = draw
                 .color_targets
@@ -794,10 +850,12 @@ impl LatteRenderer {
         let [x, y, w, h] = scissor;
         let drawn = [x, y, x + w, y + h];
         for (key, _) in draw.color_targets.iter().flatten().chain(draw.depth_target.as_ref()) {
+            let reads_it = draw.textures.iter().any(|t| t.key == *key);
             if let Some(sync) = self.feedback_sync.get_mut(key) {
                 sync.dirty = Some(sync.dirty.map_or(drawn, |[x0, y0, x1, y1]| {
                     [x0.min(drawn[0]), y0.min(drawn[1]), x1.max(drawn[2]), y1.max(drawn[3])]
                 }));
+                sync.changed_by_other |= !reads_it;
             }
         }
         self.finish_stream_out(draw);

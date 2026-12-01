@@ -84,9 +84,106 @@ fn os_dyn_load_get_allocator(
     Ok(0)
 }
 
-/// TLS is not emulated; the allocator is accepted and ignored.
+/// Kept for `OSDynLoad_GetTLSAllocator`; no module is loaded later to use it.
 #[hle_export(lib = "coreinit", name = "OSDynLoad_SetTLSAllocator")]
-fn os_dyn_load_set_tls_allocator(_ctx: &mut HleContext<'_>, _alloc: u32, _free: u32) -> i32 {
+fn os_dyn_load_set_tls_allocator(ctx: &mut HleContext<'_>, alloc: u32, free: u32) -> i32 {
+    ctx.os.coreinit.dynload_tls_allocator = (alloc, free);
+    0
+}
+
+#[hle_export(lib = "coreinit", name = "OSDynLoad_GetTLSAllocator")]
+fn os_dyn_load_get_tls_allocator(
+    ctx: &mut HleContext<'_>,
+    alloc_out: GuestPtr<u32>,
+    free_out: GuestPtr<u32>,
+) -> Result<(), HleError> {
+    let (alloc, free) = ctx.os.coreinit.dynload_tls_allocator;
+    alloc_out.write(ctx.memory, alloc)?;
+    free_out.write(ctx.memory, free)?;
+    Ok(())
+}
+
+/// `OSDynLoad_IsModuleLoaded(name, out)`: as `OSDynLoad_Acquire` for the HLE libraries,
+/// which are always loaded; -1 for others.
+#[hle_export(lib = "coreinit", name = "OSDynLoad_IsModuleLoaded")]
+fn os_dyn_load_is_module_loaded(
+    ctx: &mut HleContext<'_>,
+    name: GuestPtr<u8>,
+    out: GuestPtr<u32>,
+) -> Result<i32, HleError> {
+    let library = ctx.memory.read_c_string(name.address(), 256)?;
+    if !ctx.os.registry.knows_library(&library) {
+        return Ok(-1);
+    }
+    let handle = ctx.os.registry.library_handle(&library);
+    if !out.is_null() {
+        out.write(ctx.memory, handle)?;
+    }
+    Ok(0)
+}
+
+/// `OSDynLoad_GetModuleName(handle, buffer, size)`: copies up to `*size` bytes, as `strncpy`.
+#[hle_export(lib = "coreinit", name = "OSDynLoad_GetModuleName")]
+fn os_dyn_load_get_module_name(
+    ctx: &mut HleContext<'_>,
+    handle: u32,
+    buffer: u32,
+    size: GuestPtr<i32>,
+) -> Result<u32, HleError> {
+    let name = ctx.os.registry.library_name(handle).unwrap_or_default().to_owned();
+    let size = usize::try_from(size.read(ctx.memory)?).unwrap_or(0);
+    let mut bytes = name.into_bytes();
+    bytes.resize(size, 0);
+    ctx.memory.write_bytes(buffer, &bytes)?;
+    Ok(0)
+}
+
+#[hle_export(lib = "coreinit", name = "OSDynLoad_GetNumberOfRPLs")]
+fn os_dyn_load_get_number_of_rpls(ctx: &mut HleContext<'_>) -> i32 {
+    i32::try_from(ctx.os.registry.loaded_libraries().len()).unwrap_or(i32::MAX)
+}
+
+/// Size of `OSDynLoad_NotifyData`: name, then address, offset and size of text, data and
+/// read-only data.
+const NOTIFY_DATA_SIZE: u32 = 0x28;
+
+/// `OSDynLoad_GetRPLInfo(first, count, out)`: the libraries' names. They are HLE, with no
+/// sections in guest memory, so the section fields are 0.
+#[hle_export(lib = "coreinit", name = "OSDynLoad_GetRPLInfo")]
+fn os_dyn_load_get_rpl_info(
+    ctx: &mut HleContext<'_>,
+    first: u32,
+    count: u32,
+    out: u32,
+) -> Result<u32, HleError> {
+    if count == 0 {
+        return Ok(1);
+    }
+    let names: Vec<String> = ctx.os.registry.loaded_libraries().to_vec();
+    for i in 0..count {
+        let entry = out + i * NOTIFY_DATA_SIZE;
+        ctx.memory.fill(entry, NOTIFY_DATA_SIZE, 0)?;
+        if let Some(name) = names.get((first + i) as usize) {
+            let text = ctx.os.registry.allocate_data(name.len() as u32 + 1, 4);
+            ctx.memory.write_c_string(text, name)?;
+            ctx.memory.write_u32(entry, text)?;
+        }
+    }
+    Ok(0)
+}
+
+#[hle_export(lib = "coreinit", name = "OSDynLoad_AddNotifyCallback")]
+fn os_dyn_load_add_notify_callback(ctx: &mut HleContext<'_>, function: u32, context: u32) -> u32 {
+    if function == 0 {
+        return 0xBAD1_000E;
+    }
+    ctx.os.coreinit.dynload_notify.push((function, context));
+    0
+}
+
+#[hle_export(lib = "coreinit", name = "OSDynLoad_DelNotifyCallback")]
+fn os_dyn_load_del_notify_callback(ctx: &mut HleContext<'_>, function: u32, context: u32) -> u32 {
+    ctx.os.coreinit.dynload_notify.retain(|&entry| entry != (function, context));
     0
 }
 

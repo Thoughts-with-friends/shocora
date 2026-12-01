@@ -34,7 +34,7 @@
 use std::{
     sync::{
         Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -42,8 +42,7 @@ use std::{
 use wiiu_cafe_os::{
     CALLBACK_CORE, CafeOs, HleContext,
     coreinit::thread::{Outcome, Reschedule, TIME_SLICE},
-    dispatch,
-    fast::{self, FastCalls},
+    dispatch, fast,
 };
 use wiiu_cpu::{CpuError, CpuState, Jit, StepEvent, disassemble::disassemble};
 use wiiu_gpu::{Gpu, WriteNotifier};
@@ -51,12 +50,33 @@ use wiiu_iosu::Iosu;
 use wiiu_memory::Memory;
 use wiiu_peripherals::TimeBase;
 
-use super::{CORE_COUNT, Emulator, Status, bus::CoreBus};
+use super::{
+    CORE_COUNT, Emulator, Status,
+    bus::{CoreBus, HleRoutes, InlineCalls, Route},
+};
 
 /// A core with nothing to run looks again this often, for sleeps and alarms that are due.
 const IDLE_WAIT: Duration = Duration::from_micros(500);
+/// `OSYieldThread` calls answered at once after one that found no other thread to run on the
+/// core. Titles spin on yields (Breath of the Wild about 95 000 a second on one core), and
+/// each took the machine lock the other cores need; the time slice still rotates threads.
+const YIELDS_SKIPPED: u32 = 7;
+/// The core that spins instead of sleeping when it has nothing to run, as Cemu's main core
+/// loops: a sleeping host thread woken while another program keeps every host CPU busy waits
+/// for a whole scheduler quantum, and core 1 (the title's main and render threads) is on the
+/// path of every frame.
+const SPIN_CORE: u32 = 1;
+/// How often a core whose thread waits for the GPU looks again.
+const GPU_POLL: Duration = Duration::from_micros(100);
+/// Closer to the frame deadline than this, an idle core spins instead of sleeping: a host
+/// sleep may wake a timer tick late and hold up the vertical blank.
+const SLEEP_FLOOR: Duration = Duration::from_micros(2000);
 /// Turns of a core's loop between looks at the clock for the vertical blank.
 const DEADLINE_TURNS: u32 = 16;
+/// Guest instructions in one turn after which the next turn looks at the clock anyway: sixteen
+/// whole time slices are about 5 ms, a third of a frame the other cores spent waiting at the
+/// end of every frame for the last one to notice the vertical blank.
+const LONG_TURN: u64 = 4096;
 
 /// What the cores share, behind the machine lock.
 struct Machine<'a> {
@@ -65,18 +85,44 @@ struct Machine<'a> {
     iosu: &'a mut Iosu,
 }
 
-/// The machine lock, and a wake-up for idle cores whenever a core changed something.
+/// The machine lock, and a wake-up for each idle core when another core gave it work.
 struct Shared<'a> {
     machine: Mutex<Machine<'a>>,
-    changed: Condvar,
+    /// One per core: a core is woken only when it has something to run, like Cemu, which
+    /// wakes the core a thread became ready on. Waking every idle core on every change cost
+    /// tens of thousands of lock round trips a second for nothing.
+    wake: [Condvar; CORE_COUNT],
+    /// Set with each wake-up, for the core that waits by spinning (see [`SPIN_CORE`]).
+    woken: [AtomicBool; CORE_COUNT],
     /// Set when a core crashes or the title exits: the others stop too.
     stop: AtomicBool,
+    /// Set by the first core that sees the frame's deadline pass.
+    frame_over: AtomicBool,
     /// Host time each core waited for the lock, when profiling.
     lock_waits: [AtomicU64; CORE_COUNT],
+    /// The guest thread each core runs, for the GX2 calls made without the lock. Only the
+    /// core itself changes its thread, under the lock.
+    running: [AtomicU32; CORE_COUNT],
     profile: bool,
 }
 
 impl<'a> Shared<'a> {
+    /// Wakes the cores [`cores_to_wake`] chose.
+    fn wake_cores(&self, wake: [bool; CORE_COUNT]) {
+        for ((condvar, flag), woken) in self.wake.iter().zip(&self.woken).zip(wake) {
+            if woken {
+                flag.store(true, Ordering::Release);
+                condvar.notify_one();
+            }
+        }
+    }
+
+    /// Remembers the thread `core` runs now.
+    fn note_running(&self, core: u32, machine: &Machine<'_>) {
+        let thread = machine.os.coreinit.threads.cores[core as usize];
+        self.running[core as usize].store(thread, Ordering::Relaxed);
+    }
+
     /// The machine, for `core`.
     fn lock(&self, core: u32) -> MutexGuard<'_, Machine<'a>> {
         if !self.profile {
@@ -97,13 +143,55 @@ impl<'a> Shared<'a> {
 struct CoreReport {
     instructions: u64,
     hle_calls: u64,
+    /// HLE calls translated code answered without leaving it (also in `hle_calls`).
+    inline_calls: u64,
     core: usize,
     guest_nanos: u64,
     hle_nanos: u64,
     idle_nanos: u64,
     fast_nanos: u64,
     core_nanos: u64,
+    /// Idle waits, those that ended by timeout and then found work, and host time waiting.
+    waits: u64,
+    timeout_wakes: u64,
+    wait_nanos: u64,
+    locked_calls: u64,
+    /// When the core's thread started running (profiling).
+    started_at: Option<Instant>,
+    /// Calls per HLE entry, locked and lock-free (profiling).
+    calls: std::collections::HashMap<u32, u64>,
+    /// The longest step that began before the deadline and ended after it: what kept the
+    /// core from stopping on time (profiling). `(kind, HLE index, nanos)`.
+    straddle: Option<(StepKind, u32, u64)>,
+    /// Idle waits that ran out, by how far past the asked time they ended (profiling):
+    /// `[sleeping, spinning][bucket]`, see [`EmuStats::wait_overshoots`](super::EmuStats).
+    overshoots: [[u64; 8]; 2],
     crash: Option<String>,
+}
+
+/// What a core was doing (profiling of late frame ends).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StepKind {
+    Guest,
+    Locked,
+    Gx2,
+    Fast,
+    Idle,
+    SliceEnd,
+}
+
+impl CoreReport {
+    /// Notes a step that ran from `start` to now, if it crossed `deadline`.
+    fn note_step(&mut self, start: Option<Instant>, deadline: Instant, kind: StepKind, index: u32) {
+        let Some(start) = start else { return };
+        let end = Instant::now();
+        if start < deadline && end > deadline {
+            let nanos = (end - start).as_nanos() as u64;
+            if self.straddle.is_none_or(|(_, _, longest)| nanos > longest) {
+                self.straddle = Some((kind, index, nanos));
+            }
+        }
+    }
 }
 
 /// What every core needs to run.
@@ -111,8 +199,8 @@ struct CoreReport {
 struct CoreSetup<'s, 'a> {
     shared: &'s Shared<'a>,
     jit: &'s Jit,
-    /// HLE calls that run without the lock, and how they tell the GPU what they wrote.
-    fast: &'s FastCalls,
+    /// Where each HLE call goes: without the lock (copies, GX2 packets) or under it.
+    routes: &'s HleRoutes,
     writes: Option<&'s WriteNotifier>,
     timebase: TimeBase,
     deadline: Instant,
@@ -123,11 +211,15 @@ struct CoreSetup<'s, 'a> {
 impl Emulator {
     /// [`Self::run_frame`] with each core on a host thread of its own.
     pub(super) fn run_frame_multi_core(&mut self, deadline: Instant) {
+        if let Some(ended) = self.frame_ended.take() {
+            self.stats.outside_nanos += ended.elapsed().as_nanos() as u64;
+        }
         self.os.coreinit.threads.multi_core = true;
 
         let timebase = self.os.timebase;
-        let fast = FastCalls::new(&self.os.registry);
+        let running = self.os.coreinit.threads.cores.map(AtomicU32::new);
         let writes = self.gpu.write_notifier();
+        let routes = HleRoutes::for_os(self.hle_routes.take(), &self.os, writes.is_some());
         let (jit_memory, profile) = (self.config.jit, self.config.profile);
 
         // Cores 0 and 2 see guest memory through handles of their own.
@@ -139,16 +231,19 @@ impl Emulator {
                 gpu: &mut self.gpu,
                 iosu: &mut self.iosu,
             }),
-            changed: Condvar::new(),
+            wake: Default::default(),
+            woken: Default::default(),
             stop: AtomicBool::new(false),
+            frame_over: AtomicBool::new(false),
             lock_waits: Default::default(),
+            running,
             profile,
         };
 
         let setup = CoreSetup {
             shared: &shared,
             jit: &self.jit,
-            fast: &fast,
+            routes: &routes,
             writes: writes.as_ref(),
             timebase,
             deadline,
@@ -157,6 +252,7 @@ impl Emulator {
         };
 
         let main_memory = &mut self.memory;
+        let spawned_at = Instant::now();
         let reports: Vec<CoreReport> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             let mut main = None;
@@ -192,6 +288,16 @@ impl Emulator {
             reports
         });
 
+        if profile {
+            let now = Instant::now();
+            self.stats.join_late_nanos += now.saturating_duration_since(deadline).as_nanos() as u64;
+            for report in &reports {
+                self.stats.start_late_nanos += report
+                    .started_at
+                    .map_or(0, |at| at.saturating_duration_since(spawned_at).as_nanos() as u64);
+            }
+        }
+
         let lock_nanos: u64 =
             shared.lock_waits.iter().map(|wait| wait.load(Ordering::Relaxed)).sum();
         self.stats.lock_nanos += lock_nanos;
@@ -204,11 +310,36 @@ impl Emulator {
         for report in reports {
             self.stats.instructions += report.instructions;
             self.stats.hle_calls += report.hle_calls;
+            self.stats.inline_calls += report.inline_calls;
             self.stats.guest_nanos += report.guest_nanos;
             self.stats.hle_nanos += report.hle_nanos;
             self.stats.idle_nanos += report.idle_nanos;
             self.stats.fast_nanos += report.fast_nanos;
             self.stats.core_nanos += report.core_nanos;
+            if let Some(slot) = self.stats.core_waits.get_mut(report.core) {
+                slot[0] += report.waits;
+                slot[1] += report.timeout_wakes;
+                slot[2] += report.wait_nanos;
+                slot[3] += shared.lock_waits[report.core].load(Ordering::Relaxed);
+                slot[4] += report.locked_calls;
+            }
+            if let Some(slot) = self.stats.wait_overshoots.get_mut(report.core) {
+                for (total, counts) in
+                    slot.iter_mut().flatten().zip(report.overshoots.iter().flatten())
+                {
+                    *total += counts;
+                }
+            }
+            if let Some((kind, index, nanos)) = report.straddle {
+                let entry = self.straddles.entry((kind, index)).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += nanos;
+            }
+            if let Some(calls) = self.core_calls.get_mut(report.core) {
+                for (index, count) in &report.calls {
+                    *calls.entry(*index).or_insert(0) += count;
+                }
+            }
 
             if let Some(nanos) = self.stats.core_guest_nanos.get_mut(report.core) {
                 *nanos += report.guest_nanos;
@@ -221,6 +352,8 @@ impl Emulator {
                 }
             }
         }
+        self.hle_routes = Some(routes);
+        self.frame_ended = Some(Instant::now());
     }
 }
 
@@ -237,6 +370,7 @@ fn run_core(
     if let Some(started) = started {
         report.core_nanos = started.elapsed().as_nanos() as u64;
     }
+    report.started_at = started;
     report
 }
 
@@ -256,19 +390,36 @@ fn run_core_until(
     // The clock is looked at every few turns: a turn is often one short HLE call, and the
     // clock cost as much as the call.
     let mut turns = 0_u32;
+    let mut timed_out = false;
+    // Yields left to answer without the lock (see `YIELDS_SKIPPED`).
+    let mut skip_yields = 0_u32;
 
-    while !shared.stop.load(Ordering::Relaxed) {
+    // Set after a long run of guest code: the next turn looks at the clock.
+    let mut long_turn = false;
+
+    while !shared.stop.load(Ordering::Relaxed) && !shared.frame_over.load(Ordering::Relaxed) {
         turns = turns.wrapping_add(1);
-        if (reschedule || turns.is_multiple_of(DEADLINE_TURNS)) && Instant::now() >= setup.deadline
+        if (reschedule || long_turn || turns.is_multiple_of(DEADLINE_TURNS))
+            && Instant::now() >= setup.deadline
         {
+            // The other cores stop at their next turn rather than at their next look at the
+            // clock: the frame ends when the last core stops.
+            shared.frame_over.store(true, Ordering::Relaxed);
             break;
         }
+        long_turn = false;
 
         if reschedule {
             let timer = setup.profile.then(Instant::now);
-            match find_work(core, cpu, memory, setup) {
+            match find_work(core, cpu, memory, setup, &mut report) {
                 Err(message) => return stop_with(shared, report, message),
-                Ok(found) => reschedule = !found,
+                Ok((found, waited_out)) => {
+                    if found && timed_out {
+                        report.timeout_wakes += 1;
+                    }
+                    timed_out = waited_out;
+                    reschedule = !found;
+                }
             }
             if reschedule {
                 if let Some(timer) = timer {
@@ -280,17 +431,30 @@ fn run_core_until(
 
         let timer = setup.profile.then(Instant::now);
         let result = {
+            let inline = InlineCalls {
+                routes: setup.routes,
+                writes: setup.writes,
+                thread: &shared.running[core as usize],
+                answered: 0,
+                calls: setup.profile.then_some(&mut report.calls),
+            };
             let mut bus = CoreBus {
                 memory: &mut *memory,
                 timebase: setup.timebase,
                 jit_memory: setup.jit_memory,
+                inline: Some(inline),
             };
-            setup.jit.run(cpu, &mut bus, slice)
+            let result = setup.jit.run(cpu, &mut bus, slice);
+            let answered = bus.inline.map_or(0, |inline| inline.answered);
+            report.hle_calls += answered;
+            report.inline_calls += answered;
+            result
         };
 
         if let Some(timer) = timer {
             report.guest_nanos += timer.elapsed().as_nanos() as u64;
         }
+        report.note_step(timer, setup.deadline, StepKind::Guest, 0);
 
         let (event, executed) = match result {
             Ok(outcome) => outcome,
@@ -301,13 +465,19 @@ fn run_core_until(
         };
         report.instructions += executed;
         slice = slice.saturating_sub(executed);
+        long_turn = executed >= LONG_TURN;
 
         match event {
             StepEvent::Continue => {
                 if slice == 0 {
                     // Time slice used up: threads of equal priority on this core get a turn.
                     slice = TIME_SLICE;
-                    let ended = end_time_slice(core, cpu, memory, &mut shared.lock(core));
+                    let timer = setup.profile.then(Instant::now);
+                    let mut machine = shared.lock(core);
+                    let ended = end_time_slice(core, cpu, memory, &mut machine);
+                    shared.note_running(core, &machine);
+                    drop(machine);
+                    report.note_step(timer, setup.deadline, StepKind::SliceEnd, 0);
                     match ended {
                         Err(message) => return stop_with(shared, report, message),
                         Ok(idle) => reschedule = idle,
@@ -316,16 +486,41 @@ fn run_core_until(
             }
             StepEvent::HleCall(index) => {
                 report.hle_calls += 1;
-                if let Some(call) =
-                    setup.fast.get(index).filter(|call| !call.writes() || setup.writes.is_some())
-                {
-                    let timer = setup.profile.then(Instant::now);
-                    let mut written = |address, size| {
-                        if let Some(writes) = setup.writes {
-                            writes.note(address, size);
-                        }
-                    };
-                    match fast::run(call, cpu, memory, &setup.timebase, &mut written) {
+                if setup.profile {
+                    *report.calls.entry(index).or_insert(0) += 1;
+                }
+                let route = setup.routes.get(index);
+                // Lock-free first; a call that cannot finish there runs under the lock.
+                let (kind, outcome) = match route {
+                    Route::Fast(call) => {
+                        let timer = setup.profile.then(Instant::now);
+                        let mut written = |address, size| {
+                            if let Some(writes) = setup.writes {
+                                writes.note(address, size);
+                            }
+                        };
+                        let outcome = fast::run(call, cpu, memory, &setup.timebase, &mut written)
+                            .map_err(|error| error.to_string());
+                        (Some((StepKind::Fast, timer)), outcome)
+                    }
+                    Route::Gx2(call) => {
+                        let timer = setup.profile.then(Instant::now);
+                        let thread = shared.running[core as usize].load(Ordering::Relaxed);
+                        let outcome = setup
+                            .routes
+                            .gx2
+                            .run(call, cpu, memory, thread)
+                            .map_err(|error| error.to_string());
+                        (Some((StepKind::Gx2, timer)), outcome)
+                    }
+                    Route::Yield if skip_yields > 0 => {
+                        skip_yields -= 1;
+                        continue;
+                    }
+                    Route::Yield | Route::Locked => (None, Ok(false)),
+                };
+                if let Some((kind, timer)) = kind {
+                    match outcome {
                         Err(error) => {
                             let message = format!("{error} (lr {:#010x})", cpu.lr);
                             return stop_with(shared, report, message);
@@ -334,15 +529,25 @@ fn run_core_until(
                             if let Some(timer) = timer {
                                 report.fast_nanos += timer.elapsed().as_nanos() as u64;
                             }
+                            report.note_step(timer, setup.deadline, kind, index);
                             if done {
                                 continue;
                             }
                         }
                     }
                 }
-                match locked_call(core, index, cpu, memory, setup, &mut report) {
+                let yielding = route == Route::Yield;
+                let timer = setup.profile.then(Instant::now);
+                let called = locked_call(core, index, cpu, memory, setup, &mut report);
+                report.note_step(timer, setup.deadline, StepKind::Locked, index);
+                match called {
                     Err(message) => return stop_with(shared, report, message),
-                    Ok(idle) => reschedule = idle,
+                    Ok((idle, switched)) => {
+                        reschedule = idle;
+                        if yielding {
+                            skip_yields = if switched { 0 } else { YIELDS_SKIPPED };
+                        }
+                    }
                 }
             }
             StepEvent::SystemCall => {
@@ -366,7 +571,8 @@ fn locked_call(
     memory: &mut Memory,
     setup: CoreSetup<'_, '_>,
     report: &mut CoreReport,
-) -> Result<bool, String> {
+) -> Result<(bool, bool), String> {
+    report.locked_calls += 1;
     let timer = setup.profile.then(Instant::now);
     let mut guard = setup.shared.lock(core);
     let machine = &mut *guard;
@@ -374,6 +580,7 @@ fn locked_call(
     let threads = &mut machine.os.coreinit.threads;
     threads.enter_core(core);
     let requests = threads.requests;
+    let thread = threads.current;
 
     let result = dispatch(
         &mut HleContext {
@@ -387,9 +594,16 @@ fn locked_call(
     );
 
     let os = &mut *machine.os;
+    for (address, size) in os.code_invalidations.drain(..) {
+        setup.jit.invalidate(address, size);
+    }
+    let switched = os.coreinit.threads.current != thread;
     os.coreinit.threads.leave_core(core);
+    setup.shared.running[core as usize]
+        .store(os.coreinit.threads.cores[core as usize], Ordering::Relaxed);
 
     result.map_err(|error| format!("{error} (lr {:#010x})", cpu.lr))?;
+    let wake = cores_to_wake(os, core, memory, requests);
 
     if os.exit_code.is_some() {
         setup.shared.stop.store(true, Ordering::Relaxed);
@@ -402,16 +616,26 @@ fn locked_call(
         os.registry.note_time(index, nanos);
     }
 
-    // The call may have made a thread of another core runnable: the calls that do ask for
-    // a scheduling decision.
-    let woke = os.coreinit.threads.requests != requests;
     drop(guard);
+    setup.shared.wake_cores(wake);
 
-    if woke {
-        setup.shared.changed.notify_all();
+    Ok((idle, switched))
+}
+
+/// The cores other than `core` to wake after a change under the machine lock: those with a
+/// thread to run now, once something asked for a scheduling decision (`requests` moved on).
+/// The callback core also looks after alarms and callbacks, so it hears of every change.
+fn cores_to_wake(os: &CafeOs, core: u32, memory: &Memory, requests: u64) -> [bool; CORE_COUNT] {
+    let mut wake = [false; CORE_COUNT];
+    if os.coreinit.threads.requests == requests {
+        return wake;
     }
-
-    Ok(idle)
+    let now = os.timebase.ticks_since_boot();
+    for (other, slot) in (0..).zip(wake.iter_mut()) {
+        *slot = other != core
+            && (other == CALLBACK_CORE || os.coreinit.threads.has_work_on(other, memory, now));
+    }
+    wake
 }
 
 /// Looks for something to run; with nothing, waits until another core changes something or
@@ -425,19 +649,91 @@ fn find_work(
     cpu: &mut CpuState,
     memory: &mut Memory,
     setup: CoreSetup<'_, '_>,
-) -> Result<bool, String> {
+    report: &mut CoreReport,
+) -> Result<(bool, bool), String> {
+    // Profiling: which part of looking for work ran past the deadline (index = part × 10 + core).
+    let step = setup.profile.then(Instant::now);
     let mut machine = setup.shared.lock(core);
+    report.note_step(step, setup.deadline, StepKind::Idle, core);
+    let step = setup.profile.then(Instant::now);
+    let requests = machine.os.coreinit.threads.requests;
     let found = housekeeping(core, cpu, memory, &mut machine);
+    report.note_step(step, setup.deadline, StepKind::Idle, 10 + core);
+    setup.shared.note_running(core, &machine);
+    // Alarms and callbacks may have made threads of other cores runnable.
+    let wake = cores_to_wake(machine.os, core, memory, requests);
 
     if found != Ok(false) {
         drop(machine);
-        return found;
+        setup.shared.wake_cores(wake);
+        return found.map(|found| (found, false));
     }
+    setup.shared.wake_cores(wake);
 
-    let wait = setup.deadline.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
-    drop(setup.shared.changed.wait_timeout(machine, wait));
+    let started = Instant::now();
+    // A sleep that ends sooner than the usual look, or a wait for the GPU (which tells nobody
+    // when it gets there), shortens the wait.
+    let os = &*machine.os;
+    let (sleep_end, gpu) = os.coreinit.threads.idle_wake_hint(core);
+    let mut look = if gpu { GPU_POLL } else { IDLE_WAIT };
+    if let Some(end) = sleep_end {
+        let ticks = end.saturating_sub(os.timebase.ticks_since_boot());
+        look = look.min(os.timebase.host_duration(ticks));
+    }
+    // A host sleep overshoots by up to a timer tick (about 1 ms on Windows even at 1 ms timer
+    // resolution), and every overshoot past the deadline holds up the vertical blank for all
+    // cores. So a sleep stops short of the deadline, and the last stretch is spun.
+    let remaining = setup.deadline.saturating_duration_since(started);
+    let spin = core == SPIN_CORE || remaining <= SLEEP_FLOOR || spin_all();
+    let (timed_out, asked) = if spin {
+        drop(machine);
+        let asked = remaining.min(look);
+        (spin_until_woken(&setup.shared.woken[core as usize], started + asked), asked)
+    } else {
+        let wait = (remaining - SLEEP_FLOOR).min(look);
+        let timed_out = setup.shared.wake[core as usize]
+            .wait_timeout(machine, wait)
+            .map_or(true, |(_, result)| result.timed_out());
+        (timed_out, wait)
+    };
+    report.waits += 1;
+    let waited = started.elapsed();
+    report.wait_nanos += waited.as_nanos() as u64;
+    if setup.profile && timed_out {
+        let over = waited.saturating_sub(asked).as_micros() as u64;
+        // Buckets: <250 µs, <500 µs, <1 ms, <2, <4, <8, <16, 16 ms and more.
+        let bucket = (over / 125).checked_ilog2().map_or(0, |log| log as usize).min(7);
+        report.overshoots[usize::from(spin)][bucket] += 1;
+    }
+    report.note_step(setup.profile.then_some(started), setup.deadline, StepKind::Idle, 20 + core);
 
-    Ok(false)
+    Ok((false, timed_out))
+}
+
+/// Diagnostic: every idle core spins instead of sleeping (`SHOCORA_SPIN_ALL`).
+fn spin_all() -> bool {
+    static SPIN_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPIN_ALL.get_or_init(|| std::env::var_os("SHOCORA_SPIN_ALL").is_some())
+}
+
+/// Waits for a wake-up of the spinning core without giving up the host CPU. Returns whether
+/// the wait ran out instead.
+fn spin_until_woken(woken: &AtomicBool, until: Instant) -> bool {
+    let mut spins = 0_u32;
+    loop {
+        if woken.swap(false, Ordering::Acquire) {
+            return false;
+        }
+        spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(64) {
+            if Instant::now() >= until {
+                return true;
+            }
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 mod housekeeping_part;

@@ -94,7 +94,26 @@ fn dmae_get_last_submitted_time_stamp(ctx: &mut HleContext<'_>) -> i64 {
     now(ctx)
 }
 
+/// `DMAESemaphore(semaphore, action)`: a 64-bit little-endian counter that a DMA command
+/// signals (action 1) or waits on (action 0). Copies here finish at once, so waiting only
+/// takes the count, as Cemu does.
+#[hle_export(lib = "dmae", name = "DMAESemaphore")]
+fn dmae_semaphore(ctx: &mut HleContext<'_>, semaphore: u32, action: u32) -> Result<i64, HleError> {
+    let count = u64::from_le_bytes(ctx.memory.read_u64(semaphore)?.to_be_bytes());
+    let count = match action {
+        1 => count.wrapping_add(1),
+        0 => count.wrapping_sub(1),
+        _ => {
+            log::warn!("DMAESemaphore: unknown action {action}");
+            return Ok(now(ctx));
+        }
+    };
+    ctx.memory.write_u64(semaphore, u64::from_be_bytes(count.to_le_bytes()))?;
+    Ok(now(ctx))
+}
+
 pub const EXPORTS: &[HleExport] = &[
+    DMAE_SEMAPHORE,
     DMAE_COPY_MEM,
     DMAE_FILL_MEM,
     DMAE_WAIT_DONE,
@@ -121,5 +140,9 @@ mod tests {
         env.call("dmae", "DMAEFillMem", &[SCRATCH + 0x300, 0xAABB_CCDD, 2]);
         assert_eq!(env.memory.read_u32(SCRATCH + 0x304).unwrap(), 0xAABB_CCDD);
         assert_eq!(env.call("dmae", "DMAEWaitDone", &[0, 0]), 1);
+        env.memory.write_u64(SCRATCH + 0x400, 0).unwrap();
+        env.call("dmae", "DMAESemaphore", &[SCRATCH + 0x400, 1]);
+        env.call("dmae", "DMAESemaphore", &[SCRATCH + 0x400, 1]);
+        assert_eq!(env.memory.read_u8(SCRATCH + 0x400).unwrap(), 2);
     }
 }

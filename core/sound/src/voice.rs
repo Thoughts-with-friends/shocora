@@ -55,10 +55,19 @@ pub struct Voice {
     /// decoding with the history it has, as the loop start follows the loop end.
     #[serde(default)]
     pub stream: bool,
+    /// Whether output samples blend the two source samples around them; without it
+    /// (`AX_SRC_TYPE_NONE`) each output sample repeats the latest source sample.
+    #[serde(default = "interpolate_by_default")]
+    pub interpolate: bool,
     /// Fractional part of the resampling position, between the two samples below.
     phase: f32,
     previous: i16,
     current: i16,
+}
+
+/// Serde default of [`Voice::interpolate`] for states saved before it existed.
+const fn interpolate_by_default() -> bool {
+    true
 }
 
 impl Voice {
@@ -78,6 +87,7 @@ impl Voice {
             adpcm_state: AdpcmState::default(),
             adpcm_loop_state: None,
             stream: false,
+            interpolate: true,
             phase: 0.0,
             previous: 0,
             current: 0,
@@ -86,7 +96,7 @@ impl Voice {
 
     /// Decodes the sample at the current offset and advances by one source sample.
     #[allow(clippy::cast_possible_wrap)]
-    fn next_source_sample(&mut self, memory: &dyn SampleMemory) -> i16 {
+    fn next_source_sample<M: SampleMemory + ?Sized>(&mut self, memory: &M) -> i16 {
         let sample = match self.format {
             SampleFormat::Pcm8 => {
                 i16::from(memory.read_u8(self.base_address + self.current_offset) as i8) << 8
@@ -141,7 +151,9 @@ impl Voice {
 
     /// Produces one output sample (mono, `-1.0..=1.0`) at the voice's ratio,
     /// interpolating between source samples.
-    pub fn render(&mut self, memory: &dyn SampleMemory) -> f32 {
+    ///
+    /// Generic over the memory, so the reads of a mixer's inner loop are direct calls.
+    pub fn render<M: SampleMemory + ?Sized>(&mut self, memory: &M) -> f32 {
         if !self.playing {
             return 0.0;
         }
@@ -151,8 +163,13 @@ impl Voice {
             self.current = self.next_source_sample(memory);
             self.phase -= 1.0;
         }
+        if !self.interpolate {
+            return f32::from(self.current) / 32768.0;
+        }
         let (previous, current) = (f32::from(self.previous), f32::from(self.current));
-        (current - previous).mul_add(self.phase.min(1.0), previous) / 32768.0
+        // Plain multiply-add: `mul_add` is a C library call where the build has no FMA, and
+        // this runs for every sample of every voice.
+        f32::mul_add(current - previous, self.phase.min(1.0), previous) / 32768.0
     }
 }
 

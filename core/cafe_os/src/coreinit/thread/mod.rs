@@ -55,6 +55,7 @@ pub mod offset {
     pub const STACK_END: u32 = 0x398;
     pub const ENTRY: u32 = 0x39C;
     pub const NAME: u32 = 0x5C0;
+    pub const REQUEST_FLAGS: u32 = 0x5D8;
 }
 
 /// `"tHrD"`.
@@ -120,6 +121,9 @@ pub fn new_context(
 pub const EXPORTS: &[HleExport] = &[
     api::OS_CREATE_THREAD,
     api::OS_CREATE_THREAD_TYPE,
+    api::OS_CREATE_THREAD_TYPE_INTERNAL,
+    api::OS_SUSPEND_THREAD_NOLOCK,
+    api::OS_CANCEL_THREAD,
     api::OS_RUN_THREAD,
     api::OS_RESUME_THREAD,
     api::OS_SUSPEND_THREAD,
@@ -166,6 +170,10 @@ pub const EXPORTS: &[HleExport] = &[
     sync::OS_ACQUIRE_SPIN_LOCK,
     sync::OS_TRY_ACQUIRE_SPIN_LOCK,
     sync::OS_RELEASE_SPIN_LOCK,
+    sync::OS_TRY_ACQUIRE_SPIN_LOCK_WITH_TIMEOUT,
+    sync::OS_UNINTERRUPTIBLE_SPIN_LOCK_TRY_ACQUIRE_WITH_TIMEOUT,
+    sync::OS_LOCK_SCHEDULER,
+    sync::OS_UNLOCK_SCHEDULER,
     sync::GHS_LOCK,
     sync::GHS_UNLOCK,
     sync::OS_INIT_COND,

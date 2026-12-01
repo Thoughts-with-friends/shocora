@@ -188,8 +188,19 @@ fn read(
             return Ok(finish(Err(error), "FSReadFile", "seek"));
         }
     }
-    let len = size.saturating_mul(count) as usize;
-    match ctx.iosu.fsa.read_file(handle, len) {
+    let len = size.saturating_mul(count);
+    // Straight into guest memory when the buffer is there; otherwise the copy below fails
+    // the way the title expects.
+    if let Ok(buf) = ctx.memory.slice_mut(dst.address(), len) {
+        return Ok(match ctx.iosu.fsa.read_file_into(handle, buf) {
+            Ok(read) => {
+                ctx.gpu.note_cpu_write(dst.address(), read as u32);
+                (read as u32).checked_div(size).unwrap_or(0) as i32
+            }
+            Err(error) => finish(Err(error), "FSReadFile", ""),
+        });
+    }
+    match ctx.iosu.fsa.read_file(handle, len as usize) {
         Ok(bytes) => {
             ctx.memory.write_bytes(dst.address(), &bytes)?;
             ctx.gpu.note_cpu_write(dst.address(), bytes.len() as u32);
@@ -447,3 +458,7 @@ mod tests;
 mod async_calls;
 #[allow(unused_imports)]
 pub(crate) use async_calls::*;
+
+mod more_calls;
+#[allow(unused_imports)]
+pub(crate) use more_calls::*;

@@ -89,7 +89,12 @@ impl HostDirectory {
     }
 
     fn host_path(&self, path: &GuestPath) -> PathBuf {
-        path.components().fold(self.root.clone(), |acc, part| acc.join(part))
+        // One buffer grown in place: `join` made a new path per component.
+        let mut host = self.root.clone();
+        for part in path.components() {
+            host.push(part);
+        }
+        host
     }
 
     fn check_writable(&self, path: &GuestPath) -> Result<(), FsError> {

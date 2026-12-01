@@ -26,6 +26,7 @@ pub mod aperture;
 pub mod command;
 pub(crate) mod display;
 pub mod draw;
+pub mod fast;
 mod interrupt;
 pub mod misc;
 pub mod render_target;
@@ -46,6 +47,132 @@ use crate::hle::{HleContext, HleError, HleExport};
 /// Commands submitted to Latte once this many words are queued.
 const FLUSH_THRESHOLD: usize = 0x4_0000;
 
+/// The command buffer and the display lists being recorded.
+///
+/// It sits behind a lock of its own, apart from the machine lock: the cores make the most
+/// frequent GX2 calls, which only append packets, without the machine lock ([`fast`]), as
+/// Cemu writes them to its command buffer without its scheduler lock.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+pub struct Gx2Sink {
+    commands: Vec<u32>,
+    /// Display lists being recorded, by the thread recording them.
+    lists: std::collections::HashMap<u32, DisplayList>,
+    /// Buffers of ended display lists, for the next ones to record into (not saved).
+    #[serde(skip)]
+    spare_lists: Vec<Vec<u32>>,
+}
+
+/// [`Gx2Sink`] as the cores and the library share it.
+pub type SharedSink = std::sync::Arc<std::sync::Mutex<Gx2Sink>>;
+
+impl Gx2Sink {
+    /// Where packets of `thread` go: its display list, or the command buffer.
+    fn words(&mut self, thread: u32) -> &mut Vec<u32> {
+        match self.lists.get_mut(&thread) {
+            Some(list) => &mut list.words,
+            None => &mut self.commands,
+        }
+    }
+
+    /// Keeps a few display list buffers for the next lists.
+    fn recycle(&mut self, mut words: Vec<u32>) {
+        if self.spare_lists.len() < 8 {
+            words.clear();
+            self.spare_lists.push(words);
+        }
+    }
+
+    /// Words queued for the GPU so far.
+    pub fn queued(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// The packet emitter for `thread`.
+    pub const fn emitter(&mut self, thread: u32) -> SinkEmitter<'_> {
+        SinkEmitter { sink: self, thread }
+    }
+}
+
+/// Packet building, for the library under the machine lock and for the cores' lock-free
+/// calls alike.
+pub(crate) trait Emit {
+    /// Appends a type-3 packet.
+    fn emit(&mut self, opcode: u8, body: &[u32]);
+    /// `SET_CONTEXT_REG` for consecutive registers starting at `register`.
+    fn set_context(&mut self, register: u32, values: &[u32]);
+    /// `SET_CONFIG_REG` for consecutive registers starting at `register`.
+    fn set_config(&mut self, register: u32, values: &[u32]);
+}
+
+/// The sink as one thread writes to it.
+pub struct SinkEmitter<'a> {
+    sink: &'a mut Gx2Sink,
+    thread: u32,
+}
+
+impl Emit for SinkEmitter<'_> {
+    fn emit(&mut self, opcode: u8, body: &[u32]) {
+        let words = self.sink.words(self.thread);
+        words.push(type3_header(opcode, body.len().max(1)));
+        if body.is_empty() {
+            words.push(0);
+        } else {
+            words.extend_from_slice(body);
+        }
+    }
+
+    fn set_context(&mut self, register: u32, values: &[u32]) {
+        let words = self.sink.words(self.thread);
+        words.push(type3_header(opcode::SET_CONTEXT_REG, 1 + values.len()));
+        words.push(register - base::CONTEXT);
+        words.extend_from_slice(values);
+    }
+
+    fn set_config(&mut self, register: u32, values: &[u32]) {
+        let words = self.sink.words(self.thread);
+        words.push(type3_header(opcode::SET_CONFIG_REG, 1 + values.len()));
+        words.push(register - base::CONFIG);
+        words.extend_from_slice(values);
+    }
+}
+
+/// The library's packets go to the active thread's place.
+impl Emit for Gx2State {
+    fn emit(&mut self, opcode: u8, body: &[u32]) {
+        Self::emit(self, opcode, body);
+    }
+
+    fn set_context(&mut self, register: u32, values: &[u32]) {
+        Self::set_context(self, register, values);
+    }
+
+    fn set_config(&mut self, register: u32, values: &[u32]) {
+        Self::set_config(self, register, values);
+    }
+}
+
+/// Saves and restores the shared sink's contents.
+mod shared_sink {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::{Gx2Sink, SharedSink};
+
+    pub fn serialize<S: serde::Serializer>(
+        sink: &SharedSink,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
+        serde::Serialize::serialize(&*sink, serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SharedSink, D::Error> {
+        let sink: Gx2Sink = serde::Deserialize::deserialize(deserializer)?;
+        Ok(Arc::new(Mutex::new(sink)))
+    }
+}
+
 /// A display list being recorded.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct DisplayList {
@@ -63,9 +190,9 @@ pub struct DisplayList {
 /// recording, and packets must not land in the wrong list.
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct Gx2State {
-    commands: Vec<u32>,
-    /// Display lists being recorded, by the thread recording them.
-    lists: std::collections::HashMap<u32, DisplayList>,
+    /// The command buffer and display lists (see [`Gx2Sink`]).
+    #[serde(with = "shared_sink")]
+    sink: SharedSink,
     /// Thread of the HLE call being executed.
     pub active_thread: u32,
     pub initialized: bool,
@@ -118,13 +245,15 @@ pub struct Gx2State {
     /// GX2R creations waiting for the title's allocator, by thread.
     #[serde(default)]
     pub gx2r_pending: std::collections::BTreeMap<u32, Vec<resource::PendingCreate>>,
+    /// The command buffer's allocation, kept between flushes.
+    #[serde(skip)]
+    recycled: Vec<u32>,
 }
 
 impl Default for Gx2State {
     fn default() -> Self {
         Self {
-            commands: Vec::new(),
-            lists: std::collections::HashMap::new(),
+            sink: SharedSink::default(),
             active_thread: 0,
             initialized: false,
             main_core: 0,
@@ -151,65 +280,89 @@ impl Default for Gx2State {
             drc_gamma: 0.0,
             last_frame: 0,
             gx2r_pending: std::collections::BTreeMap::new(),
+            recycled: Vec::new(),
         }
     }
 }
 
 impl Gx2State {
-    fn sink(&mut self) -> &mut Vec<u32> {
-        match self.lists.get_mut(&self.active_thread) {
-            Some(list) => &mut list.words,
-            None => &mut self.commands,
-        }
+    /// The shared sink, for the cores' lock-free calls.
+    pub fn shared_sink(&self) -> SharedSink {
+        std::sync::Arc::clone(&self.sink)
+    }
+
+    /// The sink, locked.
+    pub(crate) fn lock_sink(&self) -> std::sync::MutexGuard<'_, Gx2Sink> {
+        self.sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Appends a type-3 packet.
-    pub(crate) fn emit(&mut self, opcode: u8, body: &[u32]) {
-        let sink = self.sink();
-        sink.push(type3_header(opcode, body.len().max(1)));
-        if body.is_empty() {
-            sink.push(0);
-        } else {
-            sink.extend_from_slice(body);
-        }
+    pub(crate) fn emit(&self, opcode: u8, body: &[u32]) {
+        let thread = self.active_thread;
+        self.lock_sink().emitter(thread).emit(opcode, body);
     }
 
     /// Appends a word that already is part of a packet (`GX2CopyDisplayList`).
-    pub(crate) fn push_raw(&mut self, word: u32) {
-        self.sink().push(word);
+    pub(crate) fn push_raw(&self, word: u32) {
+        let thread = self.active_thread;
+        self.lock_sink().words(thread).push(word);
     }
 
     /// `SET_CONTEXT_REG` for consecutive registers starting at `register`.
-    pub(crate) fn set_context(&mut self, register: u32, values: &[u32]) {
-        let sink = self.sink();
-        sink.push(type3_header(opcode::SET_CONTEXT_REG, 1 + values.len()));
-        sink.push(register - base::CONTEXT);
-        sink.extend_from_slice(values);
+    pub(crate) fn set_context(&self, register: u32, values: &[u32]) {
+        let thread = self.active_thread;
+        self.lock_sink().emitter(thread).set_context(register, values);
     }
 
     /// `SET_CONFIG_REG` for consecutive registers starting at `register`.
-    pub(crate) fn set_config(&mut self, register: u32, values: &[u32]) {
-        let sink = self.sink();
-        sink.push(type3_header(opcode::SET_CONFIG_REG, 1 + values.len()));
-        sink.push(register - base::CONFIG);
-        sink.extend_from_slice(values);
+    pub(crate) fn set_config(&self, register: u32, values: &[u32]) {
+        let thread = self.active_thread;
+        self.lock_sink().emitter(thread).set_config(register, values);
     }
 
-    pub(crate) fn begin_display_list(&mut self, address: u32, capacity: u32) {
-        self.lists.insert(self.active_thread, DisplayList { address, capacity, words: Vec::new() });
+    pub(crate) fn begin_display_list(&self, address: u32, capacity: u32) {
+        let thread = self.active_thread;
+        let mut sink = self.lock_sink();
+        let words = sink.spare_lists.pop().unwrap_or_default();
+        if let Some(old) = sink.lists.insert(thread, DisplayList { address, capacity, words }) {
+            sink.recycle(old.words);
+        }
     }
 
-    pub(crate) fn end_display_list(&mut self) -> Option<DisplayList> {
-        self.lists.remove(&self.active_thread)
+    /// Gives back the buffer of an ended display list.
+    pub(crate) fn recycle_display_list(&self, words: Vec<u32>) {
+        self.lock_sink().recycle(words);
+    }
+
+    pub(crate) fn end_display_list(&self) -> Option<DisplayList> {
+        let thread = self.active_thread;
+        self.lock_sink().lists.remove(&thread)
     }
 
     /// `(address, capacity)` of the list the active thread is recording.
     pub(crate) fn current_display_list(&self) -> Option<(u32, u32)> {
-        self.lists.get(&self.active_thread).map(|list| (list.address, list.capacity))
+        let thread = self.active_thread;
+        self.lock_sink().lists.get(&thread).map(|list| (list.address, list.capacity))
     }
 
     pub(crate) fn recording(&self) -> bool {
-        self.lists.contains_key(&self.active_thread)
+        self.lock_sink().lists.contains_key(&self.active_thread)
+    }
+
+    /// Takes the queued commands, leaving `recycled` in their place.
+    pub(crate) fn take_commands(&self, recycled: Vec<u32>) -> Vec<u32> {
+        std::mem::replace(&mut self.lock_sink().commands, recycled)
+    }
+
+    /// Words queued for the GPU so far.
+    pub(crate) fn queued(&self) -> usize {
+        self.lock_sink().queued()
+    }
+
+    /// The queued commands (tests).
+    #[cfg(test)]
+    pub(crate) fn commands(&self) -> Vec<u32> {
+        self.lock_sink().commands.clone()
     }
 }
 
@@ -223,21 +376,21 @@ pub(crate) const fn physical(address: u32) -> u32 {
 
 /// Submits everything queued so far to Latte.
 pub(crate) fn flush(ctx: &mut HleContext<'_>) -> Result<(), HleError> {
-    let commands = std::mem::take(&mut ctx.os.gx2.commands);
+    let recycled = std::mem::take(&mut ctx.os.gx2.recycled);
+    let mut commands = ctx.os.gx2.take_commands(recycled);
     if !commands.is_empty() {
         ctx.os.gx2.timestamp += 1;
         ctx.gpu.submit(ctx.memory, &commands)?;
-        // Keep the allocation for the next frame.
-        let mut recycled = commands;
-        recycled.clear();
-        ctx.os.gx2.commands = recycled;
     }
+    // Keep the allocation for the next flush.
+    commands.clear();
+    ctx.os.gx2.recycled = commands;
     Ok(())
 }
 
 /// Avoids unbounded command buffers in titles that rarely flush.
 pub(crate) fn flush_if_large(ctx: &mut HleContext<'_>) -> Result<(), HleError> {
-    if ctx.os.gx2.commands.len() >= FLUSH_THRESHOLD { flush(ctx) } else { Ok(()) }
+    if ctx.os.gx2.queued() >= FLUSH_THRESHOLD { flush(ctx) } else { Ok(()) }
 }
 
 pub const EXPORTS: &[HleExport] = &[
@@ -320,9 +473,9 @@ mod tests {
     /// Pass: an empty `emit` gives header + 0; one with a body gives header + body.
     #[test]
     fn emit_builds_type3_packets() {
-        let mut gx2 = Gx2State::default();
+        let gx2 = Gx2State::default();
         gx2.emit(0x10, &[]);
         gx2.emit(0x20, &[7, 8]);
-        assert_eq!(gx2.commands, [type3_header(0x10, 1), 0, type3_header(0x20, 2), 7, 8]);
+        assert_eq!(gx2.commands(), [type3_header(0x10, 1), 0, type3_header(0x20, 2), 7, 8]);
     }
 }

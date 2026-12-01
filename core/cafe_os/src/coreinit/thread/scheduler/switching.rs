@@ -92,7 +92,10 @@ impl Scheduler {
 
     /// Asks for a scheduling decision after the current HLE call.
     pub fn request(&mut self, mode: Reschedule) {
-        self.requests = self.requests.wrapping_add(1);
+        // A yield makes no thread runnable: idle cores need not hear of it.
+        if mode != Reschedule::Yield {
+            self.requests = self.requests.wrapping_add(1);
+        }
         self.pending = Some(match (self.pending, mode) {
             (Some(Reschedule::Block), _) | (_, Reschedule::Block) => Reschedule::Block,
             (Some(Reschedule::Yield), _) | (_, Reschedule::Yield) => Reschedule::Yield,
@@ -126,6 +129,9 @@ impl Scheduler {
                 self.threads.get(&thread).is_none_or(|t| t.state == ThreadState::Moribund)
             }
             Wait::Mutex(mutex) => self.mutexes.get(&mutex).is_none_or(|m| m.count == 0),
+            Wait::MutexTimeout { mutex, deadline } => {
+                self.mutexes.get(&mutex).is_none_or(|m| m.count == 0) || now >= deadline
+            }
             Wait::Sleep(deadline) => now >= deadline,
             Wait::MessageReceive(queue) => read(queue + offset::MESSAGE_QUEUE_USED) > 0,
             Wait::MessageSend(queue) => {
@@ -139,6 +145,7 @@ impl Scheduler {
                 read(semaphore + offset::SEMAPHORE_COUNT).cast_signed() > 0
             }
             Wait::Cond(_) => false,
+            Wait::AlarmQueue(queue) => self.alarm_queues_ready.contains(&queue),
             Wait::Gpu(timestamp) => self.gpu_retired.as_ref().is_none_or(|retired| {
                 retired.load(std::sync::atomic::Ordering::Acquire) >= timestamp
             }),
@@ -154,6 +161,44 @@ impl Scheduler {
             ThreadState::Waiting(wait) => self.wait_satisfied(wait, memory, now),
             ThreadState::Suspended | ThreadState::Moribund => false,
         }
+    }
+
+    /// Whether `core` (side by side) has a thread to run: its own current thread, blocked
+    /// or not, or another of its threads that no other core is running.
+    pub fn has_work_on(&self, core: u32, memory: &Memory, now: u64) -> bool {
+        let own = self.cores.get(core as usize).copied().unwrap_or(0);
+        self.threads.iter().any(|(address, record)| {
+            let mine = if *address == own {
+                true
+            } else {
+                record.context.core_id() == core && !self.cores.contains(address)
+            };
+            mine && self.runnable(record, memory, now)
+        })
+    }
+
+    /// What an idle `core` (side by side) waits for: the earliest timed wait of its threads,
+    /// and whether one of them waits for the GPU, which wakes nobody when it gets there.
+    pub fn idle_wake_hint(&self, core: u32) -> (Option<u64>, bool) {
+        let mut deadline: Option<u64> = None;
+        let mut gpu = false;
+        for record in self.threads.values() {
+            if record.context.core_id() != core {
+                continue;
+            }
+            match record.state {
+                ThreadState::Waiting(
+                    Wait::Sleep(at)
+                    | Wait::EventTimeout { deadline: at, .. }
+                    | Wait::MutexTimeout { deadline: at, .. },
+                ) => {
+                    deadline = Some(deadline.map_or(at, |d| d.min(at)));
+                }
+                ThreadState::Waiting(Wait::Gpu(_)) => gpu = true,
+                _ => {}
+            }
+        }
+        (deadline, gpu)
     }
 
     /// Chooses the thread to run and swaps register state on `cpu`.
@@ -264,7 +309,9 @@ impl Scheduler {
             .iter()
             .map(|(address, t)| {
                 let owner = match t.state {
-                    ThreadState::Waiting(Wait::Mutex(key)) => self
+                    ThreadState::Waiting(
+                        Wait::Mutex(key) | Wait::MutexTimeout { mutex: key, .. },
+                    ) => self
                         .mutexes
                         .get(&key)
                         .map(|m| format!(" (owner {:#010x} x{})", m.owner, m.count))
@@ -272,8 +319,9 @@ impl Scheduler {
                     _ => String::new(),
                 };
                 format!(
-                    "{address:#010x} core {} prio {} {:?}{owner} pc {:#010x} lr {:#010x}",
+                    "{address:#010x} core {} prio {} slices {} {:?}{owner} pc {:#010x} lr {:#010x}",
                     t.context.core_id(),
+                    t.slices,
                     t.priority,
                     t.state,
                     t.context.pc,

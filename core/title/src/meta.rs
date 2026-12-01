@@ -25,6 +25,8 @@ use crate::TitleError;
 pub struct TitleMeta {
     pub title_id: Option<u64>,
     pub title_version: Option<u32>,
+    /// SDK the title was built with (`app.xml`'s `sdk_version`, decimal).
+    pub sdk_version: Option<u32>,
     /// English name (`longname_en`).
     pub long_name: Option<String>,
     /// Japanese name (`longname_ja`).
@@ -73,6 +75,8 @@ impl TitleMeta {
         self.title_id = child_text(&doc, "title_id").and_then(parse_hex).or(self.title_id);
         self.title_version =
             child_text(&doc, "title_version").and_then(parse_hex).map(|v| v as u32);
+        self.sdk_version =
+            child_text(&doc, "sdk_version").and_then(|v| v.parse().ok()).or(self.sdk_version);
         Ok(())
     }
 

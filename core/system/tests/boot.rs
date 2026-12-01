@@ -117,7 +117,7 @@ fn unimplemented_imports_return_zero() {
             BL,          // bl NotImplemented → r3 = 0
             BL,          // bl exit(r3)
         ])
-        .call_import(4, "nn_ac", "ACGetStatus")
+        .call_import(4, "nn_ac", "NoSuchExportForTests")
         .call_import(8, "coreinit", "exit")
         .build();
 

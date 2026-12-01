@@ -32,9 +32,55 @@ fn exit(ctx: &mut HleContext<'_>, code: i32) {
     terminate(ctx, code);
 }
 
+/// The process ends with `status` (what `exit` does after the C runtime's cleanup).
+#[hle_export(lib = "coreinit", name = "__PPCExit")]
+fn ppc_exit(ctx: &mut HleContext<'_>, status: i32) {
+    terminate(ctx, status);
+}
+
 #[hle_export(lib = "coreinit", name = "_Exit")]
 fn underscore_exit(ctx: &mut HleContext<'_>, code: i32) {
     terminate(ctx, code);
+}
+
+/// Starts the running title again, as Cemu's `__LaunchByTitleId` with the foreground title.
+fn relaunch(ctx: &mut HleContext<'_>) {
+    ctx.os.relaunch = true;
+    terminate(ctx, 0);
+}
+
+#[hle_export(lib = "coreinit", name = "OSRestartGame")]
+pub(crate) fn os_restart_game(ctx: &mut HleContext<'_>, _argc: u32, _argv: u32) -> u32 {
+    relaunch(ctx);
+    0
+}
+
+/// Launches the title at `path` (its `code/app.xml` names it). Only the running title is
+/// here, so it is started again; another title fails as a missing `app.xml` does in Cemu.
+#[hle_export(lib = "coreinit", name = "OSLaunchTitleByPathl")]
+pub(crate) fn os_launch_title_by_pathl(
+    ctx: &mut HleContext<'_>,
+    path: u32,
+    length: u32,
+    _argc: u32,
+) -> Result<u32, HleError> {
+    const FAILED: u32 = 0x8000_0000;
+    let path = ctx.memory.read_c_string(path, length.min(1024))?;
+    let app = format!("{path}/code/app.xml");
+    let Ok(xml) = ctx.iosu.fsa.vfs().read(&app) else { return Ok(FAILED) };
+    let xml = String::from_utf8_lossy(&xml);
+    let title = xml
+        .split_once("<title_id")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(_, rest)| rest.split_once('<'))
+        .and_then(|(id, _)| u64::from_str_radix(id.trim(), 16).ok())
+        .unwrap_or(0);
+    if title == 0 || title != ctx.os.title_id {
+        log::warn!("OSLaunchTitleByPathl: cannot launch title {title:016x} from {app}");
+        return Ok(FAILED);
+    }
+    relaunch(ctx);
+    Ok(0)
 }
 
 #[hle_export(lib = "coreinit", name = "OSFatal")]

@@ -79,6 +79,11 @@ impl FrmHeap {
     }
 
     /// Allocates from the head (`align > 0`) or the tail (`align < 0`).
+    /// `(head, tail)`: the free space lies between them.
+    pub const fn free_range(&self) -> (u32, u32) {
+        (self.head, self.tail)
+    }
+
     pub fn alloc(&mut self, size: u32, align: i32) -> Option<u32> {
         let a = alignment(align);
         let size = size.max(1).next_multiple_of(4);

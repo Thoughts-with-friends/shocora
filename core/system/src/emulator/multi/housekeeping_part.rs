@@ -61,6 +61,10 @@ pub(super) fn end_time_slice(
 ) -> Result<bool, String> {
     let os = &mut *machine.os;
     os.coreinit.threads.enter_core(core);
+    let current = os.coreinit.threads.current;
+    if let Some(record) = os.coreinit.threads.threads.get_mut(&current) {
+        record.slices += 1;
+    }
 
     let result = if core == CALLBACK_CORE {
         os.end_time_slice(cpu, memory).map_err(|error| error.to_string())
@@ -79,7 +83,9 @@ pub(super) fn stop_with(
     message: String,
 ) -> CoreReport {
     shared.stop.store(true, Ordering::Relaxed);
-    shared.changed.notify_all();
+    for wake in &shared.wake {
+        wake.notify_all();
+    }
     report.crash = Some(message);
     report
 }

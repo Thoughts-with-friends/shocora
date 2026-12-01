@@ -91,6 +91,71 @@ pub struct AppConfig {
     pub graphic_packs: wiiu_graphic_pack::PackSettings,
     /// Size of the main window (points) when it was last resized, used at the next start.
     pub window_size: [u32; 2],
+    /// What the status bar shows.
+    pub status_bar: StatusBarItems,
+}
+
+/// The parts of the status bar, each shown or hidden by the player (View menu, or a right
+/// click on the bar). All are shown by default; a part missing from the file is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct StatusBarItems {
+    /// Running, paused, exited.
+    pub state: bool,
+    /// Frames per second and the frame rate mode.
+    pub fps: bool,
+    /// Emulation speed.
+    pub speed: bool,
+    /// Frame generation on or off.
+    pub frame_generation: bool,
+    /// Screen upscaling (xBRZ).
+    pub upscale: bool,
+    /// Microphone controls.
+    pub mic: bool,
+    /// Name of the running title.
+    pub title: bool,
+    /// Guest instructions run.
+    pub instructions: bool,
+    /// Netplay state and controls.
+    pub netplay: bool,
+    /// Graphics API and backend.
+    pub graphics_api: bool,
+}
+
+impl Default for StatusBarItems {
+    fn default() -> Self {
+        Self {
+            state: true,
+            fps: true,
+            speed: true,
+            frame_generation: true,
+            upscale: true,
+            mic: true,
+            title: true,
+            instructions: true,
+            netplay: true,
+            graphics_api: true,
+        }
+    }
+}
+
+impl StatusBarItems {
+    /// Every part with its translation key, in the order the bar shows them.
+    pub fn items_mut(&mut self) -> [(&'static str, &mut bool); 10] {
+        [
+            ("status.item_state", &mut self.state),
+            ("status.item_fps", &mut self.fps),
+            ("status.item_speed", &mut self.speed),
+            ("status.item_framegen", &mut self.frame_generation),
+            ("status.item_upscale", &mut self.upscale),
+            ("status.item_mic", &mut self.mic),
+            ("status.item_title", &mut self.title),
+            ("status.item_instructions", &mut self.instructions),
+            ("status.item_netplay", &mut self.netplay),
+            ("status.item_api", &mut self.graphics_api),
+        ]
+    }
 }
 
 impl Default for AppConfig {
@@ -134,6 +199,7 @@ impl Default for AppConfig {
             check_graphic_pack_updates: true,
             graphic_packs: wiiu_graphic_pack::PackSettings::new(),
             window_size: [1400, 640],
+            status_bar: StatusBarItems::default(),
         }
     }
 }
@@ -227,15 +293,20 @@ mod tests {
                 },
             ))
             .collect(),
+            status_bar: StatusBarItems { instructions: false, mic: false, ..Default::default() },
             ..AppConfig::default()
         };
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(text.contains("graphics_api = \"opengl\""));
+        assert!(text.contains("[status_bar]"));
         assert_eq!(toml::from_str::<AppConfig>(&text).unwrap(), config);
         // Missing fields fall back to defaults.
         assert_eq!(
             toml::from_str::<AppConfig>("graphics_api = \"vulkan\"").unwrap().save_dir,
             config.save_dir
         );
+        // A status bar part missing from the file is shown.
+        let partial = toml::from_str::<AppConfig>("[status_bar]\nfps = false").unwrap();
+        assert!(!partial.status_bar.fps && partial.status_bar.title);
     }
 }

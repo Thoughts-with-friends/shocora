@@ -121,6 +121,7 @@ impl ShocoraApp {
                 if ui.checkbox(&mut self.config.show_log, tr("menu.guest_log")).changed() {
                     self.save_config();
                 }
+                ui.menu_button(tr("menu.status_bar"), |ui| self.status_bar_choice(ui));
                 ui.separator();
 
                 if ui.checkbox(&mut self.config.gamepad_window, tr("menu.gamepad_window")).changed()

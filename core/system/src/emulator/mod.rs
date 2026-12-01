@@ -60,6 +60,9 @@ pub struct EmuStats {
     pub frames: u64,
     pub instructions: u64,
     pub hle_calls: u64,
+    /// HLE calls translated code answered without leaving it, side by side; also counted in
+    /// `hle_calls`.
+    pub inline_calls: u64,
     /// Host time in translated guest code, when profiling.
     pub guest_nanos: u64,
     /// Host time in HLE functions, when profiling.
@@ -75,6 +78,20 @@ pub struct EmuStats {
     pub core_nanos: u64,
     /// Host time in translated guest code per core side by side (profiling).
     pub core_guest_nanos: [u64; CORE_COUNT],
+    /// Per core side by side: idle waits, waits that timed out and then found work, host
+    /// nanoseconds waiting idle, nanoseconds waiting for the machine lock (profiling), HLE
+    /// calls under the lock.
+    pub core_waits: [[u64; 5]; CORE_COUNT],
+    /// Per core side by side, idle waits that ran out, sleeping and spinning, by how far
+    /// past the asked time they ended: under 250 µs, 500 µs, 1, 2, 4, 8, 16 ms, and more
+    /// (profiling).
+    pub wait_overshoots: [[[u64; 8]; 2]; CORE_COUNT],
+    /// Host time between the end of one frame of the cores and the start of the next.
+    pub outside_nanos: u64,
+    /// Host time from spawning the core threads to each one running (summed over cores), and
+    /// from the frame's deadline to all cores having stopped (profiling).
+    pub start_late_nanos: u64,
+    pub join_late_nanos: u64,
     /// Host time translating guest code.
     pub compile_nanos: u64,
     /// Blocks of guest code translated.
@@ -112,6 +129,14 @@ pub struct Emulator {
     audio_speed: SpeedResampler,
     /// When the next vertical blank is due.
     next_vsync: Option<std::time::Instant>,
+    /// When the cores last stopped for the vertical blank.
+    frame_ended: Option<std::time::Instant>,
+    /// Where each HLE call goes on the side-by-side cores, kept between frames.
+    hle_routes: Option<bus::HleRoutes>,
+    /// HLE calls per core side by side and entry (profiling).
+    core_calls: [std::collections::HashMap<u32, u64>; CORE_COUNT],
+    /// Steps that ran past a frame's deadline: (count, nanos) by kind and HLE index.
+    straddles: std::collections::HashMap<(multi::StepKind, u32), (u64, u64)>,
     /// Whether the cores run side by side now (see [`Config::multi_core`]).
     multi_core_running: bool,
     /// Where time slices ran out, when profiling: a guest spinning on something
@@ -185,6 +210,10 @@ impl Emulator {
             speed: GameSpeed::Normal,
             audio_speed: SpeedResampler::default(),
             next_vsync: None,
+            frame_ended: None,
+            hle_routes: None,
+            core_calls: Default::default(),
+            straddles: Default::default(),
             multi_core_running: false,
             slice_ends: std::collections::HashMap::new(),
             patches: patches::PatchState::default(),
@@ -252,6 +281,8 @@ impl Emulator {
         self.os.timebase.set_speed(speed);
         // The next blank is due at the new pace, not when the old pace said.
         self.next_vsync = None;
+        // Profiles of calls per core cover one pace.
+        self.core_calls = Default::default();
     }
 
     /// Least vertical blanks per flip from now on.
@@ -351,10 +382,57 @@ impl Emulator {
         self.memory.read_u32(address).ok()
     }
 
+    /// The `limit` HLE functions core `core` called most (profiling, side by side).
+    pub fn core_hle_top(&self, core: usize, limit: usize) -> Vec<(String, u64)> {
+        let Some(calls) = self.core_calls.get(core) else { return Vec::new() };
+        let mut list: Vec<_> =
+            calls.iter().map(|(index, count)| (self.os.registry.name_of(*index), *count)).collect();
+        list.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        list.truncate(limit);
+        list
+    }
+
+    /// What kept cores past the frame deadline most, in total host ms, and taken out of the
+    /// tally (profiling): `(step, count, ms)`.
+    pub fn take_straddles(&mut self, limit: usize) -> Vec<(String, u64, u64)> {
+        let mut list: Vec<_> = self
+            .straddles
+            .drain()
+            .map(|((kind, index), (count, nanos))| {
+                let name = match kind {
+                    multi::StepKind::Locked | multi::StepKind::Gx2 | multi::StepKind::Fast => {
+                        format!("{kind:?} {}", self.os.registry.name_of(index))
+                    }
+                    multi::StepKind::Idle => {
+                        let part = ["lock", "housekeeping", "wait"][(index / 10) as usize % 3];
+                        format!("Idle {part} core {}", index % 10)
+                    }
+                    _ => format!("{kind:?}"),
+                };
+                (name, count, nanos / 1_000_000)
+            })
+            .collect();
+        list.sort_by_key(|(_, _, ms)| std::cmp::Reverse(*ms));
+        list.truncate(limit);
+        list
+    }
+
     /// One line per guest thread (debugging).
     #[inline]
     pub fn thread_report(&self) -> Vec<String> {
-        self.os.coreinit.threads.report()
+        let threads = &self.os.coreinit.threads;
+        threads
+            .threads
+            .keys()
+            .zip(threads.report())
+            .map(|(address, line)| {
+                let attr = self
+                    .memory
+                    .read_u8(address + wiiu_cafe_os::coreinit::thread::offset::ATTR)
+                    .unwrap_or(0);
+                format!("{line} affinity {}", attr & 7)
+            })
+            .collect()
     }
 
     /// The most recent HLE calls (for crash reports).

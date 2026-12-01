@@ -135,7 +135,7 @@ impl Console {
             .spawn(move || {
                 EmuThread {
                     profile: std::env::var_os("SHOCORA_PROFILE")
-                        .map(|_| Profile::new(emulator.stats())),
+                        .map(|_| Profile::new(&emulator.stats())),
                     emulator,
                     rx,
                     render,
@@ -201,10 +201,10 @@ struct Profile {
 const PROFILE_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Profile {
-    fn new(stats: EmuStats) -> Self {
+    fn new(stats: &EmuStats) -> Self {
         Self {
             start: Instant::now(),
-            base: stats,
+            base: *stats,
             frame: Duration::ZERO,
             render_wait: Duration::ZERO,
             audio_samples: 0,
@@ -257,7 +257,7 @@ impl Profile {
         for (name, calls, nanos) in emulator.hle_slowest(8) {
             log::info!("[profile]   {name}: {calls} calls, {:.0} ms total", nanos as f64 / 1e6);
         }
-        *self = Self::new(stats);
+        *self = Self::new(&stats);
     }
 }
 

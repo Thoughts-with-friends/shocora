@@ -32,7 +32,7 @@ fn vertex_uniform_registers_become_alu_constants() {
         env.memory.write_u32(SCRATCH + 4 * i, 0x3F80_0000 + i).unwrap();
     }
     env.call("gx2", "GX2SetVertexUniformReg", &[8, 4, SCRATCH]);
-    let words = &env.os.gx2.commands;
+    let words = &env.os.gx2.commands();
     let packet = &words[words.len() - 6..];
     assert_eq!(packet[0], type3_header(opcode::SET_ALU_CONST, 5));
     assert_eq!(packet[1], 0x408);

@@ -141,6 +141,34 @@ fn os_create_thread(
     create(ctx, thread, entry, argc, argv, stack_top, stack_size, priority, attr)
 }
 
+/// The internal name of `OSCreateThreadType`, without its check of the type.
+#[hle_export(lib = "coreinit", name = "__OSCreateThreadType")]
+fn os_create_thread_type_internal(
+    ctx: &mut HleContext<'_>,
+    thread: u32,
+    entry: u32,
+    argc: u32,
+    argv: u32,
+    stack_top: u32,
+    stack_size: u32,
+    priority: i32,
+    attr: u32,
+    thread_type: u32,
+) -> Result<bool, HleError> {
+    os_create_thread_type(
+        ctx,
+        thread,
+        entry,
+        argc,
+        argv,
+        stack_top,
+        stack_size,
+        priority,
+        attr,
+        thread_type,
+    )
+}
+
 #[hle_export(lib = "coreinit", name = "OSCreateThreadType")]
 fn os_create_thread_type(
     ctx: &mut HleContext<'_>,
@@ -200,6 +228,12 @@ fn os_resume_thread(ctx: &mut HleContext<'_>, thread: u32) -> Result<i32, HleErr
     })?;
     ctx.os.coreinit.threads.request(Reschedule::Priority);
     Ok(previous.unwrap_or(0))
+}
+
+/// `OSSuspendThread` for a caller that holds the scheduler lock (the machine lock here).
+#[hle_export(lib = "coreinit", name = "__OSSuspendThreadNolock")]
+fn os_suspend_thread_nolock(ctx: &mut HleContext<'_>, thread: u32) -> Result<(), HleError> {
+    os_suspend_thread(ctx, thread).map(drop)
 }
 
 #[hle_export(lib = "coreinit", name = "OSSuspendThread")]
@@ -410,8 +444,28 @@ fn os_get_stack_pointer(ctx: &mut HleContext<'_>) -> u32 {
     ctx.cpu.gpr[1]
 }
 
+/// `OSThread::requestFlags` bit asking the thread to exit.
+const REQUEST_FLAG_CANCEL: u32 = 2;
+
+/// Asks `thread` to exit at its next `OSTestThreadCancel`; the current thread exits now.
+#[hle_export(lib = "coreinit", name = "OSCancelThread")]
+fn os_cancel_thread(ctx: &mut HleContext<'_>, thread: u32) -> Result<(), HleError> {
+    ctx.memory.write_u32(thread + offset::REQUEST_FLAGS, REQUEST_FLAG_CANCEL)?;
+    if thread == ctx.os.coreinit.threads.current {
+        exit_current(ctx, -1)?;
+    }
+    Ok(())
+}
+
+/// Exits the current thread with -1 if `OSCancelThread` asked it to.
 #[hle_export(lib = "coreinit", name = "OSTestThreadCancel")]
-fn os_test_thread_cancel(_ctx: &mut HleContext<'_>) {}
+fn os_test_thread_cancel(ctx: &mut HleContext<'_>) -> Result<(), HleError> {
+    let thread = ctx.os.coreinit.threads.current;
+    if thread != 0 && ctx.memory.read_u32(thread + offset::REQUEST_FLAGS)? == REQUEST_FLAG_CANCEL {
+        exit_current(ctx, -1)?;
+    }
+    Ok(())
+}
 
 /// Returns the previous callback (never stored, so always 0).
 #[hle_export(lib = "coreinit", name = "OSSetThreadCleanupCallback")]

@@ -74,7 +74,9 @@ fn wake(os: &mut crate::CafeOs, queue: u32) {
 /// Waits until the GPU has executed command buffer `timestamp`. The thread blocks, so the
 /// other threads and cores go on meanwhile; once the GPU is there, the HLE call starts over,
 /// and this returns `false`. Returns whether the thread blocked.
-fn wait_for_gpu(ctx: &mut HleContext<'_>, timestamp: u64) -> bool {
+pub(crate) fn wait_for_gpu(ctx: &mut HleContext<'_>, timestamp: u64) -> bool {
+    let now = ctx.os.timebase.ticks_since_boot();
+    let thread = ctx.os.coreinit.threads.current;
     if ctx
         .os
         .coreinit
@@ -83,17 +85,100 @@ fn wait_for_gpu(ctx: &mut HleContext<'_>, timestamp: u64) -> bool {
         .is_some_and(|t| matches!(t.woke_from, Some(Wait::Gpu(_))))
     {
         ctx.os.coreinit.threads.take_woke_from();
+        gpu_wait_diag::woke(thread, now);
     }
     if ctx.gpu.retired_timestamp() >= timestamp {
         return false;
     }
     // A callback borrows the core of a thread it must not block.
     if ctx.os.callbacks.active() || ctx.os.coreinit.threads.current_mut().is_none() {
+        let start = std::time::Instant::now();
         ctx.gpu.wait_timestamp(timestamp);
+        gpu_wait_diag::synchronous(start.elapsed(), now);
         return false;
     }
+    gpu_wait_diag::blocked(thread, ctx.cpu.lr, now);
     block(ctx, Wait::Gpu(timestamp));
     true
+}
+
+/// TEMPORARY diagnostic: how long guest threads wait for the GPU thread.
+mod gpu_wait_diag {
+    use std::{collections::HashMap, sync::Mutex, time::Duration};
+
+    /// Timebase ticks per second (Espresso bus clock / 4).
+    const TICKS: u64 = 62_156_250;
+
+    #[derive(Default)]
+    struct Diag {
+        start: HashMap<u32, (u64, u32)>,
+        blocks: u64,
+        ticks: u64,
+        by_lr: HashMap<u32, (u64, u64)>,
+        sync: (u64, Duration),
+        report_at: u64,
+    }
+
+    static DIAG: Mutex<Option<Diag>> = Mutex::new(None);
+
+    fn with(f: impl FnOnce(&mut Diag)) {
+        let mut guard = DIAG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(guard.get_or_insert_with(Diag::default));
+    }
+
+    pub fn blocked(thread: u32, lr: u32, now: u64) {
+        with(|d| {
+            d.start.insert(thread, (now, lr));
+        });
+    }
+
+    pub fn synchronous(took: Duration, now: u64) {
+        with(|d| {
+            d.sync.0 += 1;
+            d.sync.1 += took;
+            report(d, now);
+        });
+    }
+
+    pub fn woke(thread: u32, now: u64) {
+        with(|d| {
+            if let Some((start, lr)) = d.start.remove(&thread) {
+                let ticks = now.saturating_sub(start);
+                d.blocks += 1;
+                d.ticks += ticks;
+                let entry = d.by_lr.entry(lr).or_default();
+                entry.0 += 1;
+                entry.1 += ticks;
+            }
+            report(d, now);
+        });
+    }
+
+    fn report(d: &mut Diag, now: u64) {
+        if d.report_at == 0 {
+            d.report_at = now + 10 * TICKS;
+        }
+        if now < d.report_at {
+            return;
+        }
+        let mut top: Vec<_> = d.by_lr.iter().map(|(lr, (n, t))| (*t, *n, *lr)).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        top.truncate(4);
+        let top: Vec<String> = top
+            .iter()
+            .map(|(t, n, lr)| format!("lr {lr:#010x} x{n} {}ms", t * 1000 / TICKS))
+            .collect();
+        log::warn!(
+            "gpu waits/10s: blocked {} for {} ms; sync {} for {} ms; {}",
+            d.blocks,
+            d.ticks * 1000 / TICKS,
+            d.sync.0,
+            d.sync.1.as_millis(),
+            top.join(", ")
+        );
+        let start = std::mem::take(&mut d.start);
+        *d = Diag { start, report_at: now + 10 * TICKS, ..Diag::default() };
+    }
 }
 
 pub(super) fn notify_event(os: &mut crate::CafeOs, kind: u32) {
@@ -360,9 +445,23 @@ pub(super) fn gx2_end_display_list(
         log::warn!("display list overflow: {bytes:#x} bytes in a {:#x}-byte buffer", list.capacity);
     }
     let count = list.words.len().min(list.capacity as usize / 4);
-    for (i, word) in list.words[..count].iter().enumerate() {
-        ctx.memory.write_u32(list.address + 4 * i as u32, *word)?;
-    }
+    // One bounds check for the whole list, then big-endian words straight into it; a list
+    // across two regions goes word by word.
+    let words = &list.words[..count];
+    let written = match ctx.memory.slice_mut(list.address, count as u32 * 4) {
+        Ok(out) => {
+            for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *bytes = word.to_be_bytes();
+            }
+            Ok(())
+        }
+        Err(_) => words
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, word)| ctx.memory.write_u32(list.address + 4 * i as u32, *word)),
+    };
+    ctx.os.gx2.recycle_display_list(list.words);
+    written?;
     Ok(count as u32 * 4)
 }
 

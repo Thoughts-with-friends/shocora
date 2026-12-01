@@ -69,7 +69,10 @@ fn dc_invalidate_range(_ctx: &mut HleContext<'_>, _address: u32, _size: u32) {}
 fn dc_touch_range(_ctx: &mut HleContext<'_>, _address: u32, _size: u32) {}
 
 #[hle_export(lib = "coreinit", name = "ICInvalidateRange")]
-fn ic_invalidate_range(_ctx: &mut HleContext<'_>, _address: u32, _size: u32) {}
+fn ic_invalidate_range(ctx: &mut HleContext<'_>, address: u32, size: u32) {
+    // As Cemu: code written by the title itself must be translated again.
+    ctx.os.code_invalidations.push((address, size));
+}
 
 #[hle_export(lib = "coreinit", name = "DCZeroRange")]
 fn dc_zero_range(ctx: &mut HleContext<'_>, address: u32, size: u32) -> Result<(), HleError> {

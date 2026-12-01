@@ -116,9 +116,20 @@ pub mod resource {
 pub const REGISTER_COUNT: usize = 0x1_0000;
 
 /// All GPU registers.
-#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct RegisterFile {
     regs: Vec<u32>,
+}
+
+/// 256 KiB of registers: `clone_from` copies into the existing buffer instead of making a new one.
+impl Clone for RegisterFile {
+    fn clone(&self) -> Self {
+        Self { regs: self.regs.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.regs.clone_from(&source.regs);
+    }
 }
 
 impl std::fmt::Debug for RegisterFile {

@@ -63,6 +63,7 @@ impl Emulator {
             .find(|filter| *filter != super::super::OutputFilter::default())
             .unwrap_or_default();
         self.os.title_id = info.meta.title_id.unwrap_or(0);
+        self.os.sdk_version = info.meta.sdk_version.unwrap_or(wiiu_cafe_os::STANDALONE_SDK_VERSION);
         self.os.aoc = info
             .dlc
             .iter()
@@ -236,6 +237,9 @@ impl Emulator {
 
         // The title's save data is writable, and is stored in the host's `save` folder.
         vfs.mount("/vol/save", HostDirectory::writable(self.config.save_dir.join(title_id)))?;
+
+        // SpotPass storage (`nn_boss`), which Cemu keeps under the MLC's `usr/boss`.
+        vfs.mount(BOSS_STORAGE_DIR, HostDirectory::writable(self.config.save_dir.join("boss")))?;
 
         Ok(vfs)
     }

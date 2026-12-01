@@ -169,6 +169,9 @@ struct Emit<'a, 'b> {
     /// Ways from one leader to another, for finding out what each one may have changed.
     edges: Vec<(Dirty, usize)>,
     stubs: Vec<Stub>,
+    /// Per leader: the registers its block reads before it writes them, so with the value it
+    /// was entered with. The stubs' write-backs are added in [`Self::finish_stubs`].
+    upward: Vec<Mask>,
 }
 
 fn flags() -> MemFlagsData {

@@ -63,8 +63,7 @@ impl Latte {
                 list
             };
             count = list.len() as u32;
-            let bytes: Vec<u8> = list.iter().flat_map(|i| i.to_le_bytes()).collect();
-            self.arena_store(&bytes, 4)
+            self.arena_store_words(list, 4)
         });
         HostIndices { offset, count, max_index, stamp, checked: self.frame }
     }
@@ -202,15 +201,11 @@ impl Latte {
                 }
             }
         } else {
-            let read_alu = |offset: u32| -> Vec<u8> {
-                (0..0x400)
-                    .flat_map(|i| regs.get(base::ALU_CONST + offset + i).to_le_bytes())
-                    .collect()
-            };
-            let ps_regs = read_alu(0);
-            let vs_regs = read_alu(0x400);
-            params[0] = self.arena_store(&vs_regs, 16);
-            params[1] = self.arena_store(&ps_regs, 16);
+            let alu: &RegisterFile = regs;
+            let read_alu =
+                |offset: u32| (0..0x400).map(move |i| alu.get(base::ALU_CONST + offset + i));
+            params[0] = self.arena_store_words(read_alu(0x400), 16);
+            params[1] = self.arena_store_words(read_alu(0), 16);
         }
 
         // Vertex data.
@@ -337,7 +332,10 @@ impl Latte {
             let bias = (word1.cast_signed() >> 20) as f32 / 64.0;
             params[PARAM_PS_LOD_BIAS + unit] = bias.to_bits();
         }
-        let params_bytes: Vec<u8> = params.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut params_bytes = [0_u8; PARAMS_SIZE];
+        for (bytes, word) in params_bytes.as_chunks_mut::<4>().0.iter_mut().zip(params) {
+            *bytes = word.to_le_bytes();
+        }
         let params_offset = self.arena_write_unique(&params_bytes, PARAMS_ALIGN);
 
         let viewport = viewport_of(regs);

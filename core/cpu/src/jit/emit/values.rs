@@ -36,7 +36,13 @@ impl Emit<'_, '_> {
     }
 
     pub(super) fn read(&mut self, register: usize) -> Value {
-        self.touched |= 1 << register;
+        let bit = 1 << register;
+        self.touched |= bit;
+        // After a fallback the block has every register again; before, one it has not
+        // written yet is the one it was entered with.
+        if !self.dirty.flushed && self.dirty.local & bit == 0 {
+            self.upward[self.dirty.leader] |= bit;
+        }
         self.b.use_var(self.registers[register])
     }
 
@@ -286,6 +292,13 @@ impl Emit<'_, '_> {
                 break;
             }
         }
+        // A stub writes back what may be dirty there, and where a register is clean that is
+        // the value its block was entered with.
+        for stub in &self.stubs {
+            if !stub.at.flushed {
+                self.upward[stub.at.leader] |= incoming[stub.at.leader] & !stub.at.local;
+            }
+        }
         while let Some(Stub { block, at, kind }) = self.stubs.pop() {
             self.b.switch_to_block(block);
             self.b.seal_block(block);
@@ -313,6 +326,31 @@ impl Emit<'_, '_> {
                     });
                     self.b.ins().brif(used_up, exit, &[], self.leaders[leader], &[]);
                 }
+            }
+        }
+    }
+
+    /// Per leader: the registers it must be entered with, as `state` holds them. A region
+    /// entered at a leader loads these only, not every register it touches: returns from
+    /// calls enter regions in the middle, and most need a few registers there.
+    ///
+    /// A register is needed where some way on reads it, or writes it back unchanged, before
+    /// writing it. After a fallback the interpreter's registers are reloaded, so nothing
+    /// is needed past one.
+    pub(super) fn live_in(&self) -> Vec<Mask> {
+        let mut live = self.upward.clone();
+        loop {
+            let mut changed = false;
+            for &(at, to) in &self.edges {
+                let written = if at.flushed { Mask::MAX } else { at.local };
+                let flowing = live[to] & !written;
+                if flowing & !live[at.leader] != 0 {
+                    live[at.leader] |= flowing;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break live;
             }
         }
     }

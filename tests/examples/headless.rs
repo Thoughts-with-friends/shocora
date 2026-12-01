@@ -19,6 +19,8 @@
 //! * `SHOCORA_SWAP_INTERVAL=n`: vertical blanks per flip, whatever the title asks for.
 //! * `SHOCORA_BACKEND=auto|vulkan|dx12|gl`: host API; `auto` chooses like the GUI (default `vulkan`).
 //! * `SHOCORA_WAV=file`: saves what the TV plays. Stays outside the repository unless you say otherwise.
+//!   `file.times` gets one line per frame: milliseconds since the start and the stereo frames
+//!   that came in, to replay how the host's audio queue would have filled.
 //! * `SHOCORA_CAPTURE="flip,dir,min_pixels"` (with `SHOCORA_SHOTS`): one frame draw by draw, then exit.
 //! * `SHOCORA_CAPTURE_PROBE="x,y;x,y"` (with `SHOCORA_CAPTURE`): logs the draws writing these pixels.
 //! * `SHOCORA_CAPTURE_MIN_DRAWS=n` (with `SHOCORA_CAPTURE`): only a batch this large is captured.
@@ -636,6 +638,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut upscaled_before = 0;
     let wav = std::env::var_os("SHOCORA_WAV").map(PathBuf::from);
     let mut sound = Vec::new();
+    let mut sound_times = String::new();
+    let started = Instant::now();
 
     for frame in 0..frames {
         let held = presses
@@ -721,7 +725,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let run_elapsed = frame_start.elapsed();
 
         if wav.is_some() {
-            sound.extend(emu.take_audio());
+            let samples = emu.take_audio();
+            if !samples.is_empty() {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    sound_times,
+                    "{} {}",
+                    started.elapsed().as_millis(),
+                    samples.len() / 2
+                );
+            }
+            sound.extend(samples);
         } else if let Some(host) = &net_host {
             let _ = host.audio_sink().try_send(emu.take_audio());
         }
@@ -1150,6 +1164,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stats.compiled_blocks - last_stats.compiled_blocks,
                 );
             }
+            if profile {
+                let waits: [[u64; 5]; 3] = std::array::from_fn(|core| {
+                    std::array::from_fn(|i| {
+                        let delta = stats.core_waits[core][i]
+                            .saturating_sub(last_stats.core_waits[core][i]);
+                        if i == 2 || i == 3 { delta / 1_000_000 } else { delta }
+                    })
+                });
+                println!(
+                    "    waits per core [waits, timed out then found work, idle ms, lock ms, locked calls]: {waits:?}, outside frames {} ms, core start late {} ms, join late {} ms",
+                    stats.outside_nanos.saturating_sub(last_stats.outside_nanos) / 1_000_000,
+                    stats.start_late_nanos.saturating_sub(last_stats.start_late_nanos) / 1_000_000,
+                    stats.join_late_nanos.saturating_sub(last_stats.join_late_nanos) / 1_000_000
+                );
+                println!("    past the deadline [step, frames, ms]: {:?}", emu.take_straddles(6));
+                let overshoots: [[[u64; 8]; 2]; 3] = std::array::from_fn(|core| {
+                    std::array::from_fn(|path| {
+                        std::array::from_fn(|bucket| {
+                            stats.wait_overshoots[core][path][bucket]
+                                - last_stats.wait_overshoots[core][path][bucket]
+                        })
+                    })
+                });
+                println!(
+                    "    timed-out waits per core [sleep, spin] by overshoot (<.25 <.5 <1 <2 <4 <8 <16 >=16 ms): {overshoots:?}"
+                );
+            }
             last_stats = stats;
         }
     }
@@ -1241,9 +1282,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(path) = &wav {
         save_wav(path, &sound)?;
+        std::fs::write(path.with_extension("times"), &sound_times)?;
         println!("sound: {}", emu.sound_summary());
     }
 
+    for core in 0..3 {
+        let top = emu.core_hle_top(core, 12);
+        if !top.is_empty() {
+            println!("core {core} HLE calls: {top:?}");
+        }
+    }
     let stats = emu.stats();
     println!("threads:");
     for line in emu.thread_report() {
@@ -1255,10 +1303,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("status: {:?}", emu.status());
     println!(
-        "frames {} · {:.1} M instructions · {} HLE calls · {} PM4 packets · {} draws ({} skipped) · {} flips · {:.2?}",
+        "frames {} · {:.1} M instructions · {} HLE calls ({} inline) · {} PM4 packets · {} draws ({} skipped) · {} flips · {:.2?}",
         stats.frames,
         stats.instructions as f64 / 1e6,
         stats.hle_calls,
+        stats.inline_calls,
         stats.gpu.packets,
         stats.gpu.draws,
         stats.gpu.skipped_draws,

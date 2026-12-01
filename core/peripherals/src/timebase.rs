@@ -157,6 +157,12 @@ impl TimeBase {
         self.ticks_at_speed_start + elapsed * u64::from(self.speed.halves()) / 2
     }
 
+    /// Host time until `ticks` more guest ticks have passed at the current speed.
+    #[inline]
+    pub fn host_duration(&self, ticks: u64) -> Duration {
+        ticks_to_duration(ticks.saturating_mul(2) / u64::from(self.speed.halves().max(1)))
+    }
+
     /// Ticks since 2000-01-01 (`OSGetTime`).
     #[inline]
     pub fn ticks_since_epoch(&self) -> u64 {

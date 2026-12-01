@@ -174,6 +174,24 @@ pub struct AxState {
     #[serde(default)]
     frames_skipped: u64,
     user_protection: u32,
+    /// `AXSetDeviceUpsampleStage`, per device (TV, GamePad).
+    #[serde(default)]
+    upsample_stage: [u32; 2],
+    /// `AXSetAuxReturnVolume` of the TV's aux buses (Cemu keeps only the TV's).
+    #[serde(default)]
+    aux_return_volume: [u16; 3],
+    /// `AXSetDefaultMixerSelect`; `None` until set (Cemu's start value is the PPC mixer).
+    #[serde(default)]
+    default_mixer_select: Option<u32>,
+    /// `AXSetDeviceRemixMatrix`: (device, inputs, outputs) to the guest matrix.
+    #[serde(default)]
+    remix_matrices: Vec<((u32, u32, u32), u32)>,
+    /// Guest array of `AXVPBMULTI`, made on the first `AXAcquireMultiVoice`.
+    #[serde(default)]
+    multi_voice_base: u32,
+    /// `snduser2`'s mixer (`MIX*`).
+    #[serde(default)]
+    mix: mix::MixState,
     /// Interleaved stereo for the host.
     #[serde(skip)]
     pub output: VecDeque<i16>,
@@ -229,7 +247,7 @@ impl AxState {
                 let value = if third == 0 {
                     before
                 } else {
-                    (at(channel, whole + 1) - before).mul_add(third as f32 / 3.0, before)
+                    f32::mul_add((at(channel, whole + 1) - before), third as f32 / 3.0, before)
                 };
                 output.push(value as i16);
             }
@@ -323,6 +341,7 @@ impl CafeOs {
                     sample = lpf.process(sample);
                 }
                 gains = [gains[0] + step[0], gains[1] + step[1]];
+                // Plain multiply-add: `mul_add` is a C library call where the build has no FMA.
                 frame[0] = f32::mul_add(sample, gains[0], frame[0]);
                 frame[1] = f32::mul_add(sample, gains[1], frame[1]);
             }
@@ -383,6 +402,9 @@ offset_setters! {
 
 /// Placeholder work area: the effects stay dry, like in Cemu.
 const FX_MEM_SIZE: u32 = 0xC;
+
+/// `snduser2`'s mixer, sound tables and dry effects.
+pub const MIX_EXPORTS: &[HleExport] = mix::EXPORTS;
 
 pub const EXPORTS: &[HleExport] = &[
     AX_INIT,
@@ -450,6 +472,30 @@ pub const EXPORTS: &[HleExport] = &[
     AXFX_DELAY_EXP_INIT,
     AXFX_DELAY_EXP_SETTINGS,
     AXFX_DELAY_EXP_SETTINGS_UPDATE,
+    AX_SET_DEVICE_UPSAMPLE_STAGE,
+    AX_GET_DEVICE_UPSAMPLE_STAGE,
+    AX_SET_AUX_RETURN_VOLUME,
+    AX_SET_DEFAULT_MIXER_SELECT,
+    AX_GET_DEFAULT_MIXER_SELECT,
+    AX_REGISTER_CALLBACK,
+    AX_SET_DEVICE_REMIX_MATRIX,
+    AX_GET_DEVICE_REMIX_MATRIX,
+    AX_GET_DEVICE_FINAL_OUTPUT,
+    AX_SET_VOICE_SRC_TYPE,
+    AX_ACQUIRE_MULTI_VOICE,
+    AX_FREE_MULTI_VOICE,
+    AX_GET_MULTI_VOICE_REFORMAT_BUFFER_SIZE,
+    AX_SET_MULTI_VOICE_TYPE,
+    AX_SET_MULTI_VOICE_ADPCM,
+    AX_SET_MULTI_VOICE_SRC_TYPE,
+    AX_SET_MULTI_VOICE_OFFSETS,
+    AX_SET_MULTI_VOICE_VE,
+    AX_SET_MULTI_VOICE_SRC_RATIO,
+    AX_SET_MULTI_VOICE_SRC,
+    AX_SET_MULTI_VOICE_LOOP,
+    AX_SET_MULTI_VOICE_STATE,
+    AX_SET_MULTI_VOICE_ADPCM_LOOP,
+    AX_IS_MULTI_VOICE_RUNNING,
 ];
 
 #[cfg(test)]
@@ -457,8 +503,15 @@ pub const EXPORTS: &[HleExport] = &[
 mod tests;
 
 mod ax_state;
+mod device_exports;
+mod mix;
+mod multivoice;
 mod voice_exports;
 #[allow(unused_imports)]
 pub(crate) use ax_state::*;
+#[allow(unused_imports)]
+pub(crate) use device_exports::*;
+#[allow(unused_imports)]
+pub(crate) use multivoice::*;
 #[allow(unused_imports)]
 pub(crate) use voice_exports::*;

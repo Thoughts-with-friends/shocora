@@ -365,6 +365,8 @@ pub struct Latte {
     fetch_cache: HashMap<u64, Arc<Vec<shader::Attribute>>>,
     /// Kept between draws: every draw builds a key in it.
     key_buffer: Vec<u8>,
+    /// Kept between draws: words turned into the bytes the arena takes.
+    word_bytes: Vec<u8>,
     /// Hash of a shader program, valid for a guest address.
     code_cache: HashMap<(u32, u32), CachedCode>,
     next_module_id: u64,

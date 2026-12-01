@@ -88,8 +88,13 @@ pub(crate) fn unlock(ctx: &mut HleContext<'_>, key: u32) {
             // Most releases find nobody waiting: a scheduling decision would be wasted on them,
             // and titles release locks a million times a second.
             if state.contended {
-                let waited = Wait::Mutex(key);
-                if scheduler.threads.values().any(|t| t.state == ThreadState::Waiting(waited)) {
+                let waits = |state| match state {
+                    ThreadState::Waiting(Wait::Mutex(m) | Wait::MutexTimeout { mutex: m, .. }) => {
+                        m == key
+                    }
+                    _ => false,
+                };
+                if scheduler.threads.values().any(|t| waits(t.state)) {
                     scheduler.request(Reschedule::Priority);
                 } else if let Some(state) = scheduler.mutexes.get_mut(&key) {
                     state.contended = false;
@@ -213,6 +218,58 @@ fn os_acquire_spin_lock(ctx: &mut HleContext<'_>, spinlock: u32) -> bool {
 fn os_try_acquire_spin_lock(ctx: &mut HleContext<'_>, spinlock: u32) -> bool {
     try_lock(ctx, spinlock) == Lock::Acquired
 }
+
+/// Cemu yields until the lock is free or `timeout` (ns) passes. Here the thread waits for the
+/// release or the deadline, whichever comes first, and the call runs again when it wakes.
+fn try_lock_with_timeout(ctx: &mut HleContext<'_>, key: u32, timeout_ns: u64) -> bool {
+    let woke = ctx.os.coreinit.threads.take_woke_from();
+    if try_lock(ctx, key) == Lock::Acquired {
+        return true;
+    }
+    let now = ctx.os.timebase.ticks_since_boot();
+    // Woken by a release another thread won, the wait goes on to the first deadline.
+    let deadline = match woke {
+        Some(Wait::MutexTimeout { mutex, deadline }) if mutex == key => deadline,
+        _ => {
+            let ticks = u128::from(timeout_ns) * u128::from(wiiu_peripherals::timebase::FREQUENCY)
+                / 1_000_000_000;
+            now.saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+        }
+    };
+    if now >= deadline {
+        return false;
+    }
+    if let Some(state) = ctx.os.coreinit.threads.mutexes.get_mut(&key) {
+        state.contended = true;
+    }
+    block(ctx, Wait::MutexTimeout { mutex: key, deadline });
+    false
+}
+
+#[hle_export(lib = "coreinit", name = "OSTryAcquireSpinLockWithTimeout")]
+fn os_try_acquire_spin_lock_with_timeout(
+    ctx: &mut HleContext<'_>,
+    spinlock: u32,
+    timeout: u64,
+) -> bool {
+    try_lock_with_timeout(ctx, spinlock, timeout)
+}
+
+#[hle_export(lib = "coreinit", name = "OSUninterruptibleSpinLock_TryAcquireWithTimeout")]
+fn os_uninterruptible_spin_lock_try_acquire_with_timeout(
+    ctx: &mut HleContext<'_>,
+    spinlock: u32,
+    timeout: u64,
+) -> bool {
+    try_lock_with_timeout(ctx, spinlock, timeout)
+}
+
+/// The machine lock already keeps HLE calls apart: the scheduler lock has nothing to add.
+#[hle_export(lib = "coreinit", name = "__OSLockScheduler")]
+fn os_lock_scheduler(_ctx: &mut HleContext<'_>, _object: u32) {}
+
+#[hle_export(lib = "coreinit", name = "__OSUnlockScheduler")]
+fn os_unlock_scheduler(_ctx: &mut HleContext<'_>, _object: u32) {}
 
 #[hle_export(lib = "coreinit", name = "OSReleaseSpinLock")]
 fn os_release_spin_lock(ctx: &mut HleContext<'_>, spinlock: u32) -> bool {
@@ -364,13 +421,18 @@ const fn waits_on_event(state: ThreadState, event: u32) -> bool {
 /// happens to the event's state before they run. Returns how many woke.
 fn wake_event_waiters(ctx: &mut HleContext<'_>, event: u32, limit: usize) -> usize {
     let threads = &mut ctx.os.coreinit.threads.threads;
-    let mut waiters: Vec<_> =
-        threads.iter_mut().filter(|(_, t)| waits_on_event(t.state, event)).collect();
-    waiters.sort_by_key(|(_, t)| t.priority);
-    let woken = waiters.len().min(limit);
-    for (_, thread) in waiters.into_iter().take(limit) {
+    let mut woken = 0;
+    // Each pass takes the most important waiter left (the first of equals, as a stable sort
+    // would): a woken thread no longer waits. No list of waiters is built.
+    while woken < limit {
+        let next = threads
+            .values_mut()
+            .filter(|t| waits_on_event(t.state, event))
+            .min_by_key(|t| t.priority);
+        let Some(thread) = next else { break };
         thread.state = ThreadState::Ready;
         thread.woken_from_queue = Some(event);
+        woken += 1;
     }
     woken
 }

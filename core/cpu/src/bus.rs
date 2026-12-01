@@ -88,6 +88,14 @@ pub trait Bus {
     fn fast_memory(&mut self) -> Option<*mut u8> {
         None
     }
+
+    /// Answers HLE call `index` at once, for translated code that reached it, when the call
+    /// needs nothing but this core's registers and memory; `state.pc` is already past the
+    /// call. Returns false to leave it to the caller of [`Jit::run`](crate::Jit::run), as a
+    /// [`StepEvent::HleCall`](crate::StepEvent::HleCall).
+    fn hle_call(&mut self, _state: &mut crate::CpuState, _index: u32) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

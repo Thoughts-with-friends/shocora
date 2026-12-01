@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 
 use wiiu_cpu::CpuState;
 
-/// A guest function to call with up to eight integer arguments.
+/// A guest function to call with integer arguments (past eight, on the stack).
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GuestCall {
     pub function: u32,
@@ -68,6 +68,18 @@ impl Callbacks {
         self.queue.len()
     }
 
+    /// Arguments past the eighth of the next call: they go on its stack, at `sp + 8`, before
+    /// [`Self::begin`] (see [`Self::stack_pointer`]).
+    pub fn next_stack_args(&self) -> &[u32] {
+        self.queue.front().and_then(|call| call.args.get(8..)).unwrap_or(&[])
+    }
+
+    /// The stack pointer a callback starts with.
+    #[inline]
+    pub const fn stack_pointer(&self) -> u32 {
+        self.stack_top.wrapping_sub(0x20)
+    }
+
     /// Starts the next queued call on `cpu`; `return_stub` becomes its `lr`.
     pub fn begin(&mut self, cpu: &mut CpuState, return_stub: u32) -> bool {
         if self.saved.is_some() || self.stack_top == 0 {
@@ -79,7 +91,7 @@ impl Callbacks {
 
         cpu.pc = call.function;
         cpu.lr = return_stub;
-        cpu.gpr[1] = self.stack_top - 0x20;
+        cpu.gpr[1] = self.stack_pointer();
 
         for (i, arg) in call.args.iter().take(8).enumerate() {
             cpu.gpr[3 + i] = *arg;

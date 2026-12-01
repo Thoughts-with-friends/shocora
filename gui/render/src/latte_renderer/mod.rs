@@ -139,6 +139,11 @@ pub struct LatteRenderer {
     feedback_copies: HashMap<SurfaceKey, wgpu::Texture>,
     /// What each feedback copy holds, so that only what draws changed since is copied.
     feedback_sync: HashMap<SurfaceKey, draw::FeedbackSync>,
+    /// Draws that read what they draw to, one after another (decals over a G-buffer), share
+    /// one copy: only a draw that does not read the surface makes the next copy necessary.
+    /// Saves a copy and a render pass per such draw; a draw no longer sees the ones just
+    /// before it in the same run. `SHOCORA_FAST_FEEDBACK` (experiment).
+    fast_feedback: bool,
     /// Attachments larger than the pass (a depth buffer 768x624 under a 768x620 picture,
     /// as Xenoblade Chronicles X has) are drawn into a surface of the pass's size, which
     /// clears and copies of the large one reach too.
@@ -379,6 +384,7 @@ impl LatteRenderer {
             dummy_textures: HashMap::default(),
             feedback_copies: HashMap::default(),
             feedback_sync: HashMap::default(),
+            fast_feedback: std::env::var_os("SHOCORA_FAST_FEEDBACK").is_some(),
             aliases: HashMap::default(),
             readbacks_recorded: Vec::new(),
             readbacks_in_flight: Vec::new(),
@@ -606,6 +612,9 @@ struct Counters {
     /// Textures sampled while attached: depth without and with depth or stencil writes, color
     /// in the attached slice and level, and color elsewhere in the surface.
     feedback: [u64; 4],
+    /// TEMPORARY: feedback copies by pattern, and splits that copied nothing.
+    patterns: std::collections::HashMap<String, u64>,
+    feedback_no_copy: u64,
 }
 
 impl Counters {
@@ -623,6 +632,12 @@ impl Counters {
             self.bind_groups_made as f64 / flips,
             self.feedback.map(|count| (count as f64 / flips).round() as u64),
         );
+        let mut top: Vec<_> = self.patterns.iter().map(|(k, n)| (*n, k.clone())).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        println!("  feedback without a copy per flip: {:.1}", self.feedback_no_copy as f64 / flips);
+        for (count, pattern) in top.iter().take(10) {
+            println!("  feedback {:.1}/flip: {pattern}", *count as f64 / flips);
+        }
         *self = Self::default();
     }
 }

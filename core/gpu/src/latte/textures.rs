@@ -223,6 +223,7 @@ impl Default for Latte {
             shader_uses: HashMap::new(),
             fetch_cache: HashMap::new(),
             key_buffer: Vec::new(),
+            word_bytes: Vec::new(),
             code_cache: HashMap::new(),
             next_module_id: 1,
             stream_buffers: Vec::new(),
@@ -338,18 +339,31 @@ impl Latte {
     /// Indices of two triangles per rect. The second one is chosen in the vertex
     /// shader, which alone knows the corner positions: see `RECT_ENTRY_POINT`.
     pub(super) fn rect_corners(&mut self, list: &[u32], base_vertex: u32) -> Vec<u32> {
-        let corners: Vec<u32> = list.iter().map(|i| i.wrapping_add(base_vertex)).collect();
-        let bytes: Vec<u8> = corners.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let first_word = self.arena_store(&bytes, 4) >> 2;
-        let mut out = Vec::with_capacity(corners.len() * 2);
-        for (rect, triangle) in corners.as_chunks::<3>().0.iter().enumerate() {
+        let corners = list.iter().map(|i| i.wrapping_add(base_vertex));
+        let first_word = self.arena_store_words(corners, 4) >> 2;
+        let mut out = Vec::with_capacity(list.len() * 2);
+        for (rect, triangle) in list.as_chunks::<3>().0.iter().enumerate() {
             let word = first_word + rect as u32 * 3;
-            out.extend_from_slice(triangle);
+            out.extend(triangle.iter().map(|i| i.wrapping_add(base_vertex)));
             out.extend((0..3).map(|corner| {
                 shader::RECT_CORNER_FLAG | (corner << shader::RECT_CORNER_SHIFT) | word
             }));
         }
         out
+    }
+
+    /// [`Self::arena_store`] of little-endian words, through a buffer kept between calls.
+    pub(super) fn arena_store_words(
+        &mut self,
+        words: impl IntoIterator<Item = u32>,
+        align: u32,
+    ) -> u32 {
+        let mut bytes = std::mem::take(&mut self.word_bytes);
+        bytes.clear();
+        bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        let offset = self.arena_store(&bytes, align);
+        self.word_bytes = bytes;
+        offset
     }
 
     pub(super) fn arena_write_unique(&mut self, data: &[u8], align: u32) -> u32 {

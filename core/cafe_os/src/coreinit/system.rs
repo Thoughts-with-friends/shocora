@@ -124,15 +124,125 @@ fn ghs_flock_ptr(ctx: &mut HleContext<'_>, _iob: u32) -> u32 {
     ctx.os.coreinit.ghs_flock
 }
 
-/// `errno` is per-thread on hardware; only the C runtime reads it back.
+/// Per-file locks, as Cemu's `GHS_FOPEN_MAX`.
+const GHS_FOPEN_MAX: u32 = 100;
+/// The thread's `errno` (`OSContext::ghs_errno`).
+const THREAD_GHS_ERRNO: u32 = 0x300;
+/// Exception-handling globals in the thread's C runtime block (`crt_t` at +0x3A0).
+const THREAD_EH_GLOBALS: u32 = 0x408;
+const THREAD_EH_MEM_MANAGE: u32 = 0x40C;
+const THREAD_EH_STORE_GLOBALS: u32 = 0x430;
+const THREAD_EH_STORE_GLOBALS_TDEH: u32 = 0x448;
+
+/// The running thread's `errno`, or the shared one outside a thread.
+fn errno_address(ctx: &HleContext<'_>) -> Option<u32> {
+    let thread = ctx.os.coreinit.threads.current;
+    (thread != 0).then_some(thread + THREAD_GHS_ERRNO)
+}
+
 #[hle_export(lib = "coreinit", name = "__gh_set_errno")]
-fn gh_set_errno(ctx: &mut HleContext<'_>, value: u32) {
-    ctx.os.coreinit.errno = value;
+fn gh_set_errno(ctx: &mut HleContext<'_>, value: u32) -> Result<(), HleError> {
+    match errno_address(ctx) {
+        Some(address) => ctx.memory.write_u32(address, value)?,
+        None => ctx.os.coreinit.errno = value,
+    }
+    Ok(())
 }
 
 #[hle_export(lib = "coreinit", name = "__gh_get_errno")]
-fn gh_get_errno(ctx: &mut HleContext<'_>) -> u32 {
-    ctx.os.coreinit.errno
+fn gh_get_errno(ctx: &mut HleContext<'_>) -> Result<u32, HleError> {
+    match errno_address(ctx) {
+        Some(address) => Ok(ctx.memory.read_u32(address)?),
+        None => Ok(ctx.os.coreinit.errno),
+    }
+}
+
+#[hle_export(lib = "coreinit", name = "__gh_errno_ptr")]
+fn gh_errno_ptr(ctx: &mut HleContext<'_>) -> u32 {
+    errno_address(ctx).unwrap_or(0)
+}
+
+#[hle_export(lib = "coreinit", name = "__get_eh_init_block")]
+fn get_eh_init_block(_ctx: &mut HleContext<'_>) -> u32 {
+    0
+}
+
+/// `offset` inside the running thread, or 0 outside a thread.
+fn in_thread(ctx: &HleContext<'_>, offset: u32) -> u32 {
+    let thread = ctx.os.coreinit.threads.current;
+    if thread == 0 { 0 } else { thread + offset }
+}
+
+#[hle_export(lib = "coreinit", name = "__get_eh_globals")]
+fn get_eh_globals(ctx: &mut HleContext<'_>) -> Result<u32, HleError> {
+    match in_thread(ctx, THREAD_EH_GLOBALS) {
+        0 => Ok(0),
+        address => Ok(ctx.memory.read_u32(address)?),
+    }
+}
+
+#[hle_export(lib = "coreinit", name = "__get_eh_mem_manage")]
+fn get_eh_mem_manage(ctx: &mut HleContext<'_>) -> u32 {
+    in_thread(ctx, THREAD_EH_MEM_MANAGE)
+}
+
+#[hle_export(lib = "coreinit", name = "__get_eh_store_globals")]
+fn get_eh_store_globals(ctx: &mut HleContext<'_>) -> u32 {
+    in_thread(ctx, THREAD_EH_STORE_GLOBALS)
+}
+
+#[hle_export(lib = "coreinit", name = "__get_eh_store_globals_tdeh")]
+fn get_eh_store_globals_tdeh(ctx: &mut HleContext<'_>) -> u32 {
+    in_thread(ctx, THREAD_EH_STORE_GLOBALS_TDEH)
+}
+
+/// The lock key of per-file lock `index`.
+fn flock_key(ctx: &mut HleContext<'_>, index: u32) -> Option<u32> {
+    if index >= GHS_FOPEN_MAX {
+        return None;
+    }
+    if ctx.os.coreinit.ghs_flock_keys == 0 {
+        ctx.os.coreinit.ghs_flock_keys = ctx.os.registry.allocate_data(4 * GHS_FOPEN_MAX, 4);
+    }
+    Some(ctx.os.coreinit.ghs_flock_keys + 4 * index)
+}
+
+/// `__ghs_flock_create(flock)`: takes a free per-file lock and writes its index.
+#[hle_export(lib = "coreinit", name = "__ghs_flock_create")]
+fn ghs_flock_create(ctx: &mut HleContext<'_>, flock: u32) -> Result<(), HleError> {
+    let used = &mut ctx.os.coreinit.ghs_flock_used;
+    let Some(index) = (0..GHS_FOPEN_MAX).find(|&i| used[i as usize / 64] & (1 << (i % 64)) == 0)
+    else {
+        log::warn!("__ghs_flock_create: no lock available");
+        return Ok(());
+    };
+    used[index as usize / 64] |= 1 << (index % 64);
+    if let Some(key) = flock_key(ctx, index) {
+        ctx.os.coreinit.threads.mutexes.remove(&key);
+    }
+    ctx.memory.write_u32(flock, index)?;
+    Ok(())
+}
+
+#[hle_export(lib = "coreinit", name = "__ghs_flock_destroy")]
+fn ghs_flock_destroy(ctx: &mut HleContext<'_>, index: u32) {
+    if index < GHS_FOPEN_MAX {
+        ctx.os.coreinit.ghs_flock_used[index as usize / 64] &= !(1 << (index % 64));
+    }
+}
+
+#[hle_export(lib = "coreinit", name = "__ghs_flock_file")]
+fn ghs_flock_file(ctx: &mut HleContext<'_>, index: u32) {
+    if let Some(key) = flock_key(ctx, index) {
+        sync::lock(ctx, key);
+    }
+}
+
+#[hle_export(lib = "coreinit", name = "__ghs_funlock_file")]
+fn ghs_funlock_file(ctx: &mut HleContext<'_>, index: u32) {
+    if let Some(key) = flock_key(ctx, index) {
+        sync::unlock(ctx, key);
+    }
 }
 
 // ---- Fibers ----------------------------------------------------------------
@@ -252,6 +362,20 @@ fn os_v_report(ctx: &mut HleContext<'_>, format: u32, list: u32) -> Result<(), H
     Ok(())
 }
 
+/// `COSVReport(module, level, format, list)`.
+#[hle_export(lib = "coreinit", name = "COSVReport")]
+fn cos_v_report(
+    ctx: &mut HleContext<'_>,
+    _module: u32,
+    _level: u32,
+    format: u32,
+    list: u32,
+) -> Result<(), HleError> {
+    let text = format_va_list(ctx, format, list)?;
+    ctx.os.print(text);
+    Ok(())
+}
+
 #[hle_export(lib = "coreinit", name = "COSWarn")]
 fn cos_warn(
     ctx: &mut HleContext<'_>,
@@ -259,6 +383,48 @@ fn cos_warn(
     format: u32,
     va: crate::hle::VaStart,
 ) -> Result<(), HleError> {
+    let text = format_va_start(ctx, format, va)?;
+    ctx.os.print(text);
+    Ok(())
+}
+
+/// `OSLogPrintf(a, b, c, format, ...)`, prefixed as Cemu does.
+#[hle_export(lib = "coreinit", name = "OSLogPrintf")]
+fn os_log_printf(
+    ctx: &mut HleContext<'_>,
+    a: i32,
+    b: i32,
+    c: i32,
+    format: u32,
+    va: crate::hle::VaStart,
+) -> Result<(), HleError> {
+    let text = format_va_start(ctx, format, va)?;
+    ctx.os.print(format!("[OSLogPrintf-{a}-{b}-{c}] {text}"));
+    Ok(())
+}
+
+#[hle_export(lib = "coreinit", name = "__OSGetProcessSDKVersion")]
+fn os_get_process_sdk_version(ctx: &mut HleContext<'_>) -> u32 {
+    ctx.os.sdk_version
+}
+
+/// Drivers are not run here (Cemu stubs these too).
+#[hle_export(lib = "coreinit", name = "OSDriver_Register")]
+fn os_driver_register(_ctx: &mut HleContext<'_>) -> u32 {
+    0
+}
+
+#[hle_export(lib = "coreinit", name = "OSDriver_Deregister")]
+fn os_driver_deregister(_ctx: &mut HleContext<'_>, _module: u32, _driver: i32) -> u32 {
+    0
+}
+
+/// `format` with the variadic arguments that follow the fixed ones.
+fn format_va_start(
+    ctx: &HleContext<'_>,
+    format: u32,
+    va: crate::hle::VaStart,
+) -> Result<String, HleError> {
     struct Args<'c, 'a>(crate::hle::ArgReader, &'c HleContext<'a>);
     impl VarArgs for Args<'_, '_> {
         fn next_int(&mut self) -> Result<u32, HleError> {
@@ -275,9 +441,7 @@ fn cos_warn(
         }
     }
     let text = ctx.memory.read_c_string(format, MAX_STRING)?;
-    let text = printf::format(&text, &mut Args(va.0, ctx))?;
-    ctx.os.print(text);
-    Ok(())
+    printf::format(&text, &mut Args(va.0, ctx))
 }
 
 #[cfg(test)]

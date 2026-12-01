@@ -245,3 +245,27 @@ fn ex_offsets_address_other_buffers() {
     let back = super::units_in(voice.format, a - voice.base_address);
     assert_eq!(voice.current_offset - back, 0x40);
 }
+
+/// Intent: a multi-voice takes one voice per channel and gives them back when freed, as
+/// Cemu's `AXAcquireMultiVoice` does.
+/// Pass: two channels give two distinct voices; a bad channel count is -0x15; freeing clears
+/// the record; the reformat size follows the format.
+#[test]
+fn multi_voice_takes_one_voice_per_channel() {
+    let mut env = TestEnv::new();
+    let (info, out) = (SCRATCH, SCRATCH + 0x100);
+    env.memory.write_u16(info + 0x4A, 7).unwrap();
+    assert_eq!(env.call("sndcore2", "AXAcquireMultiVoice", &[1, 0, 0, info, out]), 0xFFFF_FFEB);
+    env.memory.write_u16(info + 0x4A, 2).unwrap();
+    assert_eq!(env.call("sndcore2", "AXAcquireMultiVoice", &[1, 0, 0, info, out]), 0);
+    let multi = env.memory.read_u32(out).unwrap();
+    assert_eq!(env.memory.read_u32(multi + 4).unwrap(), 2);
+    let (a, b) =
+        (env.memory.read_u32(multi + 8).unwrap(), env.memory.read_u32(multi + 12).unwrap());
+    assert!(a != 0 && b != 0 && a != b);
+    env.call("sndcore2", "AXFreeMultiVoice", &[multi]);
+    assert_eq!(env.memory.read_u32(multi).unwrap(), 0);
+    assert_eq!(env.memory.read_u32(multi + 8).unwrap(), 0);
+    env.call("sndcore2", "AXGetMultiVoiceReformatBufferSize", &[0, 2, 9, out]);
+    assert_eq!(env.memory.read_u32(out).unwrap(), 32);
+}

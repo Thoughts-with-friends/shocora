@@ -80,9 +80,7 @@ impl Emulator {
         if self.switch_core_mode() {
             // 6. Run the multi-core frame loop and finalize the frame.
             self.run_frame_multi_core(deadline);
-            if let Some(code) = self.os.exit_code {
-                self.status = Status::Exited(code);
-            }
+            self.note_exit();
 
             self.finish_gx2_frame();
             self.stats.frames += 1;
@@ -138,6 +136,7 @@ impl Emulator {
                     memory: &mut self.memory,
                     timebase: self.os.timebase,
                     jit_memory: self.config.jit,
+                    inline: None,
                 };
                 // The JIT can access memory directly.
                 self.jit.run(&mut self.cores[MAIN_CORE], &mut bus, budget.min(slice))
@@ -195,6 +194,9 @@ impl Emulator {
                         self.crash(format!("{error} (lr {:#010x})", self.cores[MAIN_CORE].lr));
                         return;
                     }
+                    for (address, size) in self.os.code_invalidations.drain(..) {
+                        self.jit.invalidate(address, size);
+                    }
 
                     if let Some(timer) = timer {
                         let nanos = timer.elapsed().as_nanos() as u64;
@@ -229,8 +231,8 @@ impl Emulator {
 
         // 12. Wait until the VSync deadline if pacing is enabled.
         // 13. Update exit status.
-        if let Some(code) = self.os.exit_code {
-            self.status = Status::Exited(code);
+        if self.os.exit_code.is_some() {
+            self.note_exit();
         } else if self.config.paced {
             wait_until(deadline);
         }
@@ -272,5 +274,25 @@ impl Emulator {
     fn crash(&mut self, message: String) {
         log::error!("emulation stopped: {message}");
         self.status = Status::Crashed(message);
+    }
+}
+
+impl Emulator {
+    /// Records that the title exited, or boots it again when it asked to be restarted
+    /// (`OSRestartGame`, as Cemu relaunches the foreground title).
+    fn note_exit(&mut self) {
+        let Some(code) = self.os.exit_code else { return };
+        if self.os.relaunch {
+            log::info!("title asked to restart");
+            match self.reset() {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    self.crash(error.to_string());
+                    return;
+                }
+            }
+        }
+        self.status = Status::Exited(code);
     }
 }

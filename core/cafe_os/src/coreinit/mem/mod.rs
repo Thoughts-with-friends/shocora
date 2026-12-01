@@ -28,6 +28,7 @@ pub mod exp_api;
 pub mod exp_heap;
 pub mod frm_api;
 pub mod frm_heap;
+pub mod list_api;
 pub mod unit_api;
 
 use std::collections::BTreeMap;
@@ -56,6 +57,7 @@ pub mod magic {
     pub const FRAME: u32 = 0x4652_4D48; // "FRMH"
     pub const BLOCK: u32 = 0x424C_4B48; // "BLKH"
     pub const UNIT: u32 = 0x554E_5448; // "UNTH"
+    pub const USER: u32 = 0x5553_5248; // "USRH"
 }
 
 /// Offsets inside `MEMHeapBase`, which games read directly.

@@ -21,6 +21,25 @@ use wiiu_hle_macros::hle_export;
 use crate::hle::HleContext;
 
 /// Threads are torn down with the process; nothing to block.
+/// There is no clipboard: as Cemu, a caller with a buffer gets 0 bytes.
+#[hle_export(lib = "coreinit", name = "OSCopyFromClipboard")]
+fn os_copy_from_clipboard(
+    ctx: &mut HleContext<'_>,
+    data: u32,
+    size: u32,
+) -> Result<bool, crate::hle::HleError> {
+    if size == 0 || (ctx.memory.read_u32(size)? == 0 && data == 0) {
+        return Ok(false);
+    }
+    ctx.memory.write_u32(size, 0)?;
+    Ok(true)
+}
+
+/// Set up by the title's C runtime before `main`; the default heap here exists from boot.
+/// Cemu leaves this unimplemented.
+#[hle_export(lib = "coreinit", name = "CoreInitDefaultHeap")]
+fn core_init_default_heap(_ctx: &mut HleContext<'_>) {}
+
 #[hle_export(lib = "coreinit", name = "OSBlockThreadsOnExit")]
 fn os_block_threads_on_exit(_ctx: &mut HleContext<'_>) {}
 

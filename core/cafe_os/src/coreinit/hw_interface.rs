@@ -130,6 +130,21 @@ fn os_read_register_16(_ctx: &mut HleContext<'_>, _interface: u32, _offset: u32)
     0
 }
 
+#[hle_export(lib = "coreinit", name = "OSReadRegister32")]
+fn os_read_register_32(_ctx: &mut HleContext<'_>, _interface: u32, _offset: u32) -> u32 {
+    0
+}
+
+/// Writes to the video interface change nothing here (Cemu ignores them too).
+#[hle_export(lib = "coreinit", name = "OSWriteRegister16")]
+fn os_write_register_16(_ctx: &mut HleContext<'_>, _value: u32, _interface: u32, _offset: u32) {}
+
+#[hle_export(lib = "coreinit", name = "OSWriteRegister32")]
+fn os_write_register_32(_ctx: &mut HleContext<'_>, _value: u32, _interface: u32, _offset: u32) {}
+
+#[hle_export(lib = "coreinit", name = "OSModifyRegister16")]
+fn os_modify_register_16(_ctx: &mut HleContext<'_>, _interface: u32, _a: u32, _b: u32, _c: u32) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

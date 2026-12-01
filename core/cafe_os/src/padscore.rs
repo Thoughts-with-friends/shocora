@@ -300,6 +300,15 @@ fn channel_mut<'a>(ctx: &'a mut HleContext<'_>, channel: u32) -> Option<&'a mut 
 
 // ---- WPAD ------------------------------------------------------------------
 
+/// Starts the Wii remote library unless it is already starting or running, as Cemu.
+#[hle_export(lib = "padscore", name = "WPADInit")]
+fn wpad_init(ctx: &mut HleContext<'_>) {
+    let state = &mut ctx.os.padscore.wpad_state;
+    if !matches!(state, WpadState::Initializing | WpadState::Acquired) {
+        *state = WpadState::Initializing;
+    }
+}
+
 #[hle_export(lib = "padscore", name = "WPADGetStatus")]
 const fn wpad_get_status(_ctx: &mut HleContext<'_>) -> u32 {
     1
@@ -433,6 +442,7 @@ fn wpad_set_data_format(ctx: &mut HleContext<'_>, channel: u32, format: u32) -> 
 }
 
 pub const EXPORTS: &[HleExport] = &[
+    WPAD_INIT,
     WPAD_GET_STATUS,
     WPAD_GET_BATTERY_LEVEL,
     WPAD_PROBE,

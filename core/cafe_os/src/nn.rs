@@ -87,6 +87,11 @@ fn act_get_mii_name(ctx: &mut HleContext<'_>, out: u32) -> Result<u32, HleError>
     Ok(0)
 }
 
+pub mod act;
+pub mod boss;
+pub mod fp;
+pub mod olv;
+
 pub use crate::padscore::PRO_CHANNELS;
 
 /// `SWKBD`/`SYSApp`-style launches cannot happen; report the title as launched normally.

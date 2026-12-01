@@ -394,7 +394,7 @@ pub(super) fn gx2_set_special_state(ctx: &mut HleContext<'_>, state: u32, enable
         ctx.os.gx2.set_context(reg::PA_CL_CLIP_CNTL, &[0x49_0000]);
     } else {
         ctx.os.gx2.set_context(reg::PA_CL_VTE_CNTL, &[VTE_DEFAULT]);
-        set_clip_control(&mut ctx.os.gx2, 1, 1, 0);
+        set_clip_control(&ctx.os.gx2, 1, 1, 0);
     }
 }
 

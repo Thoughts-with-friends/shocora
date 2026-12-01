@@ -236,5 +236,16 @@
   "packs.translating": "Translating...",
   "packs.translate_failed": "Translation failed: {error}",
   "netplay.stream_quality": "Picture sent to player 2",
-  "netplay.stream_quality_hint": "The host's TV and GamePad pictures are scaled to this size (the GamePad to 1080p at most) and sent as H.264.\nThe graphics card's video encoder does the work, which keeps it light and the delay short.\nWhen the other PC cannot play it, JPEG is sent instead.\n2K at most: larger pictures delayed the picture and the buttons."
+  "netplay.stream_quality_hint": "The host's TV and GamePad pictures are scaled to this size (the GamePad to 1080p at most) and sent as H.264.\nThe graphics card's video encoder does the work, which keeps it light and the delay short.\nWhen the other PC cannot play it, JPEG is sent instead.\n2K at most: larger pictures delayed the picture and the buttons.",
+  "menu.status_bar": "Status bar",
+  "status.item_state": "State",
+  "status.item_fps": "FPS",
+  "status.item_speed": "Speed",
+  "status.item_framegen": "Frame generation",
+  "status.item_upscale": "Upscaling",
+  "status.item_mic": "Microphone",
+  "status.item_title": "Title name",
+  "status.item_instructions": "Instructions run",
+  "status.item_netplay": "Netplay",
+  "status.item_api": "Graphics API"
 }

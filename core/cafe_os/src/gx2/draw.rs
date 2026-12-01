@@ -26,15 +26,21 @@ use wiiu_gpu::{
 };
 use wiiu_hle_macros::hle_export;
 
-use super::{Gx2State, physical, surface::Gx2Surface};
+use super::{Emit, physical, surface::Gx2Surface};
 use crate::hle::{HleContext, HleError, HleExport};
 
 // ---- Draw calls ------------------------------------------------------------
 
 /// `GX2IndexType::U32_BE`.
-const INDEX_U32_BE: u32 = 9;
+pub(super) const INDEX_U32_BE: u32 = 9;
 
-fn draw_setup(gx2: &mut Gx2State, mode: u32, index_type: u32, base_vertex: u32, instances: u32) {
+pub(super) fn draw_setup(
+    gx2: &mut impl Emit,
+    mode: u32,
+    index_type: u32,
+    base_vertex: u32,
+    instances: u32,
+) {
     gx2.emit(opcode::SET_CTL_CONST, &[0, base_vertex]);
     gx2.set_config(config::VGT_PRIMITIVE_TYPE, &[mode]);
     gx2.emit(opcode::INDEX_TYPE, &[index_type]);
@@ -124,8 +130,8 @@ fn read_rbuffer(ctx: &HleContext<'_>, buffer: u32) -> Result<RBuffer, HleError> 
     })
 }
 
-fn set_buffer_resource(
-    gx2: &mut Gx2State,
+pub(super) fn set_buffer_resource(
+    gx2: &mut impl Emit,
     register: u32,
     address: u32,
     size: u32,
@@ -229,12 +235,23 @@ fn uniform_registers(
     count: u32,
     values: u32,
 ) -> Result<(), HleError> {
+    emit_uniform_registers(&mut ctx.os.gx2, ctx.memory, offset, count, values)
+}
+
+/// `SET_ALU_CONST` with `count` (whole vec4s) constants from `values`.
+pub(super) fn emit_uniform_registers(
+    gx2: &mut impl Emit,
+    memory: &wiiu_memory::Memory,
+    offset: u32,
+    count: u32,
+    values: u32,
+) -> Result<(), HleError> {
     let mut body = Vec::with_capacity(1 + count as usize);
     body.push(offset);
     for i in 0..count & !3 {
-        body.push(ctx.memory.read_u32(values + 4 * i)?);
+        body.push(memory.read_u32(values + 4 * i)?);
     }
-    ctx.os.gx2.emit(opcode::SET_ALU_CONST, &body);
+    gx2.emit(opcode::SET_ALU_CONST, &body);
     Ok(())
 }
 
@@ -407,8 +424,8 @@ const NUM_FORMAT_INT: u32 = 1;
 const NUM_FORMAT_SCALED: u32 = 2;
 
 /// Sampler register index of the first unit of each stage.
-const SAMPLER_BASE_PIXEL: u32 = 0;
-const SAMPLER_BASE_VERTEX: u32 = 18;
+pub(super) const SAMPLER_BASE_PIXEL: u32 = 0;
+pub(super) const SAMPLER_BASE_VERTEX: u32 = 18;
 const SAMPLER_BASE_GEOMETRY: u32 = 36;
 
 pub const EXPORTS: &[HleExport] = &[
@@ -451,6 +468,6 @@ pub const EXPORTS: &[HleExport] = &[
 #[path = "draw_tests.rs"]
 mod tests;
 
-mod shaders_textures;
+pub(super) mod shaders_textures;
 #[allow(unused_imports)]
 pub(crate) use shaders_textures::*;

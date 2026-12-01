@@ -59,7 +59,7 @@ const EXPORT_FORMAT: [u8; 0x40] = [
 ];
 
 /// Queues `SET_CONTEXT_REG` for consecutive registers starting at `register`.
-pub(crate) fn set_context_regs(ctx: &mut HleContext<'_>, register: u32, values: &[u32]) {
+pub(crate) fn set_context_regs(ctx: &HleContext<'_>, register: u32, values: &[u32]) {
     let mut body = vec![register - base::CONTEXT];
     body.extend_from_slice(values);
     ctx.os.gx2.emit(opcode::SET_CONTEXT_REG, &body);
@@ -178,7 +178,7 @@ fn gx2_set_color_buffer(
 /// Tells the GPU layer which surface a target slot views: register values
 /// alone do not carry the real width.
 fn announce_target(
-    ctx: &mut HleContext<'_>,
+    ctx: &HleContext<'_>,
     slot: u32,
     surface: &Gx2Surface,
     view_mip: u32,

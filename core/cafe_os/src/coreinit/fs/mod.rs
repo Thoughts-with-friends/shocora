@@ -21,10 +21,12 @@
 //! emulated I/O processor (IOSU). Terms such as HLE, JIT or shader are explained in
 //! `docs/guide/wiiu_term.md`.
 pub mod api;
+mod fsa_client;
 pub mod mutate;
 
 use std::collections::HashMap;
 
+pub use fsa_client::FSA_EXPORTS;
 use wiiu_iosu::{FsaError, FsaStat};
 use wiiu_memory::{Memory, MemoryError};
 
@@ -72,17 +74,33 @@ pub struct FsState {
     /// thread blocks until there is room; here they go in as the title takes messages out.
     #[serde(default)]
     pub undelivered: Vec<(u32, u32)>,
+    /// Guest copy of the `FSAGetStatusStr` texts (0 until first asked).
+    #[serde(default)]
+    pub fsa_strings: u32,
+    /// `FSAAddClient` clients (open `/dev/fsa` handles), kept apart from the `FSClient`s.
+    #[serde(default)]
+    pub fsa_clients: HashMap<u32, Client>,
 }
 
 impl FsState {
     /// Makes `path` absolute using the client's working directory.
     pub fn resolve(&self, client: u32, path: &str) -> String {
-        if path.starts_with('/') {
-            return path.to_owned();
-        }
-        let cwd = self.clients.get(&client).map_or("/", |c| c.cwd.as_str());
-        format!("{}/{path}", cwd.trim_end_matches('/'))
+        join(self.clients.get(&client), path)
     }
+
+    /// [`Self::resolve`] for an `FSAAddClient` client.
+    pub fn resolve_fsa(&self, client: u32, path: &str) -> String {
+        join(self.fsa_clients.get(&client), path)
+    }
+}
+
+/// `path` made absolute against `client`'s working directory (the root without one).
+fn join(client: Option<&Client>, path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_owned();
+    }
+    let cwd = client.map_or("/", |c| c.cwd.as_str());
+    format!("{}/{path}", cwd.trim_end_matches('/'))
 }
 
 /// Maps an FSA failure to the `FSStatus` the guest sees.

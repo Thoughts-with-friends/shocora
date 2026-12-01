@@ -43,6 +43,8 @@ pub enum Wait {
     Join(u32),
     /// An `OSMutex`/`OSFastMutex`/spinlock to become free.
     Mutex(u32),
+    /// A mutex or spin lock to be released, or a deadline (`OSTryAcquireSpinLockWithTimeout`).
+    MutexTimeout { mutex: u32, deadline: u64 },
     /// The timebase to reach a deadline (ticks since boot).
     Sleep(u64),
     /// A message queue to become non-empty.
@@ -61,6 +63,8 @@ pub enum Wait {
     Rendezvous { rendezvous: u32, mask: u32 },
     /// The GPU to execute a command buffer (`GX2DrawDone`, timestamps, a full queue).
     Gpu(u64),
+    /// An `OSAlarmQueue` to hold a fired alarm (`OSGetAlarmFromQueue`).
+    AlarmQueue(u32),
 }
 
 /// Guest-visible lifecycle of a thread.
@@ -113,6 +117,8 @@ pub struct ThreadRecord {
     pub pending_cond: Option<PendingCond>,
     /// Set by `OSWakeupThread`; lets the restarted `OSSleepThread` return.
     pub woken_from_queue: Option<u32>,
+    /// Time slices this thread used up (profiling).
+    pub slices: u64,
     last_run: u64,
 }
 
@@ -129,6 +135,7 @@ impl ThreadRecord {
             woke_from: None,
             pending_cond: None,
             woken_from_queue: None,
+            slices: 0,
             last_run: 0,
         }
     }
@@ -210,6 +217,9 @@ pub struct Scheduler {
     /// The GPU's retired timestamp, for [`Wait::Gpu`]; without it, the GPU is never behind.
     #[serde(skip)]
     pub gpu_retired: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// `OSAlarmQueue`s holding fired alarms, for [`Wait::AlarmQueue`].
+    #[serde(default)]
+    pub alarm_queues_ready: std::collections::BTreeSet<u32>,
 }
 
 #[cfg(test)]

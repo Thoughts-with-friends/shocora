@@ -48,7 +48,7 @@ impl LowPass {
     }
 
     pub fn process(&mut self, sample: f32) -> f32 {
-        let out = self.a0.mul_add(sample, -self.b0 * self.previous);
+        let out = self.b0.mul_add(-self.previous, self.a0 * sample);
         self.previous = out;
         out
     }
@@ -83,8 +83,9 @@ impl Biquad {
     pub fn process(&mut self, sample: f32) -> f32 {
         let [b0, b1, b2] = self.b;
         let [a1, a2] = self.a;
-        let feed_forward = b2.mul_add(self.x[1], b1.mul_add(self.x[0], b0 * sample));
-        let out = a2.mul_add(self.y[1], a1.mul_add(self.y[0], feed_forward));
+        // Plain arithmetic, not `mul_add`: that is a C library call where the build has no FMA.
+        let feed_forward = f32::mul_add(b2, self.x[1], f32::mul_add(b1, self.x[0], b0 * sample));
+        let out = f32::mul_add(a2, self.y[1], f32::mul_add(a1, self.y[0], feed_forward));
         // The output goes on as computed; the history the DSP keeps is a 16-bit sample.
         self.y = [out.clamp(-1.0, HISTORY_MAX), self.y[0]];
         self.x = [sample, self.x[0]];

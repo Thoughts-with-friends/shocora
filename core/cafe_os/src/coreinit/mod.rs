@@ -20,22 +20,30 @@
 pub mod alarm;
 pub mod atomic;
 pub mod cache;
+pub mod codegen;
 pub mod core;
 pub mod coroutine;
 pub mod dynload;
 pub mod exit;
 pub mod fs;
 pub mod hw_interface;
+pub mod im;
+pub mod ios;
+pub mod ipc_buf;
 pub mod lc;
+pub mod mcp;
 pub mod mem;
 pub mod memory;
+pub mod memory_mapping;
 pub mod misc;
 pub mod mp;
+pub mod osscreen;
 pub mod printf;
 pub mod report;
 pub mod settings;
 pub mod shared_data;
 pub mod system;
+pub mod system_info;
 pub mod thread;
 pub mod time;
 
@@ -66,6 +74,13 @@ pub struct CoreinitState {
     pub home_button_menu: bool,
     /// `(alloc, free)` function pointers set by `OSDynLoad_SetAllocator`.
     pub dynload_allocator: (u32, u32),
+    /// `(alloc, free)` set by `OSDynLoad_SetTLSAllocator`.
+    #[serde(default)]
+    pub dynload_tls_allocator: (u32, u32),
+    /// `(function, context)` pairs of `OSDynLoad_AddNotifyCallback`. No module is loaded
+    /// later (every system library is HLE), so they are kept but never called.
+    #[serde(default)]
+    pub dynload_notify: Vec<(u32, u32)>,
     pub locked_cache: lc::LockedCache,
     pub shared_data: shared_data::SharedData,
     pub mp: mp::MpState,
@@ -77,11 +92,34 @@ pub struct CoreinitState {
     /// Slot returned by `__ghs_flock_ptr` (0 until first call).
     pub ghs_flock: u32,
     pub errno: u32,
+    /// Keys of the 100 per-file locks of `__ghs_flock_create` (0 until first call).
+    #[serde(default)]
+    pub ghs_flock_keys: u32,
+    /// Which of the per-file locks are taken.
+    #[serde(default)]
+    pub ghs_flock_used: [u64; 2],
+    /// `OSAllocVirtAddr` ranges.
+    #[serde(default)]
+    pub virtual_ranges: memory_mapping::VirtualRanges,
+    /// `OSScreen` buffers.
+    #[serde(default)]
+    pub osscreen: osscreen::OsScreen,
+    /// Handle of the system heap behind `OSAllocFromSystem` (0 until first call).
+    #[serde(default)]
+    pub sys_heap: u32,
+    /// `MEMSetFillValForHeap` values: allocated, freed, unused memory.
+    #[serde(default = "default_heap_fill")]
+    pub heap_fill: [u32; 3],
     /// Stack pointer and return address under each thread's running fibers.
     pub fibers: std::collections::HashMap<u32, Vec<(u32, u32)>>,
     pub serial_interface: hw_interface::SerialInterface,
     /// Initial thread-local storage of the RPX, copied per thread by `__tls_get_addr`.
     pub tls_image: Option<wiiu_rpl::TlsImage>,
+}
+
+/// Cemu's initial heap fill values.
+const fn default_heap_fill() -> [u32; 3] {
+    [0xC3C3_C3C3, 0xF3F3_F3F3, 0xD3D3_D3D3]
 }
 
 pub const EXPORTS: &[HleExport] = &[
@@ -108,10 +146,12 @@ pub const EXPORTS: &[HleExport] = &[
     mp::MP_RESET_TASK_Q,
     mp::MP_ENQUE_TASK,
     mp::MP_DEQUE_TASKS,
+    mp::MP_DEQUE_TASK,
     mp::MP_START_TASK_Q,
     mp::MP_STOP_TASK_Q,
     mp::MP_GET_TASK_Q_INFO,
     mp::MP_WAIT_TASK_Q,
+    mp::MP_WAIT_TASK_Q_WITH_TIMEOUT,
     mp::MP_RUN_TASKS_FROM_TASK_Q,
     mp::MP_RUN_TASK,
     mp::MP_TASK_RETURN,
@@ -150,11 +190,31 @@ pub const EXPORTS: &[HleExport] = &[
     system::GHS_FLOCK_PTR,
     system::GH_SET_ERRNO,
     system::GH_GET_ERRNO,
+    system::GH_ERRNO_PTR,
+    system::GET_EH_INIT_BLOCK,
+    system::GET_EH_GLOBALS,
+    system::GET_EH_MEM_MANAGE,
+    system::GET_EH_STORE_GLOBALS,
+    system::GET_EH_STORE_GLOBALS_TDEH,
+    system::GHS_FLOCK_CREATE,
+    system::GHS_FLOCK_DESTROY,
+    system::GHS_FLOCK_FILE,
+    system::GHS_FUNLOCK_FILE,
     system::OS_SWITCH_FIBER_EX,
     system::OS_SWITCH_FIBER,
     system::FIBER_RETURN,
     system::OS_V_REPORT,
     system::COS_WARN,
+    system::COS_V_REPORT,
+    system::OS_LOG_PRINTF,
+    system::OS_GET_PROCESS_SDK_VERSION,
+    system::OS_DRIVER_REGISTER,
+    system::OS_DRIVER_DEREGISTER,
+    alarm::OS_INIT_ALARM_QUEUE,
+    alarm::OS_INIT_ALARM_QUEUE_EX,
+    alarm::OS_SET_ALARM_EX,
+    alarm::OS_SET_PERIODIC_ALARM_EX,
+    alarm::OS_GET_ALARM_FROM_QUEUE,
     alarm::OS_CREATE_ALARM,
     alarm::OS_CREATE_ALARM_EX,
     alarm::OS_SET_ALARM,
@@ -165,6 +225,10 @@ pub const EXPORTS: &[HleExport] = &[
     alarm::OS_SET_ALARM_USER_DATA,
     alarm::OS_GET_ALARM_USER_DATA,
     hw_interface::OS_READ_REGISTER_32_EX,
+    hw_interface::OS_READ_REGISTER_32,
+    hw_interface::OS_WRITE_REGISTER_16,
+    hw_interface::OS_WRITE_REGISTER_32,
+    hw_interface::OS_MODIFY_REGISTER_16,
     hw_interface::OS_WRITE_REGISTER_32_EX,
     hw_interface::OS_READ_REGISTER_16,
     cache::OS_MEMORY_BARRIER,
@@ -195,9 +259,19 @@ pub const EXPORTS: &[HleExport] = &[
     dynload::OS_DYN_LOAD_SET_ALLOCATOR,
     dynload::OS_DYN_LOAD_GET_ALLOCATOR,
     dynload::OS_DYN_LOAD_SET_TLS_ALLOCATOR,
+    dynload::OS_DYN_LOAD_GET_TLS_ALLOCATOR,
+    dynload::OS_DYN_LOAD_IS_MODULE_LOADED,
+    dynload::OS_DYN_LOAD_GET_MODULE_NAME,
+    dynload::OS_DYN_LOAD_GET_NUMBER_OF_RPLS,
+    dynload::OS_DYN_LOAD_GET_RPL_INFO,
+    dynload::OS_DYN_LOAD_ADD_NOTIFY_CALLBACK,
+    dynload::OS_DYN_LOAD_DEL_NOTIFY_CALLBACK,
     exit::EXIT,
     exit::UNDERSCORE_EXIT,
+    exit::PPC_EXIT,
     exit::OS_FATAL,
+    exit::OS_RESTART_GAME,
+    exit::OS_LAUNCH_TITLE_BY_PATHL,
     fs::api::FS_INIT,
     fs::api::FS_SHUTDOWN,
     fs::api::FS_ADD_CLIENT,
@@ -226,6 +300,17 @@ pub const EXPORTS: &[HleExport] = &[
     fs::api::FS_CLOSE_DIR,
     fs::api::FS_GET_ASYNC_RESULT,
     fs::api::FS_OPEN_FILE_ASYNC,
+    fs::api::FS_OPEN_FILE_EX,
+    fs::api::FS_OPEN_FILE_EX_ASYNC,
+    fs::api::FS_APPEND_FILE,
+    fs::api::FS_APPEND_FILE_ASYNC,
+    fs::api::FS_CHANGE_DIR_ASYNC,
+    fs::api::FS_GET_CWD_ASYNC,
+    fs::api::FS_GET_POS_FILE_ASYNC,
+    fs::api::FS_IS_EOF_ASYNC,
+    fs::api::FS_SET_USER_DATA,
+    fs::api::FS_GET_USER_DATA,
+    fs::api::FS_GET_CURRENT_CMD_BLOCK,
     fs::api::FS_CLOSE_FILE_ASYNC,
     fs::api::FS_READ_FILE_ASYNC,
     fs::api::FS_READ_FILE_WITH_POS_ASYNC,
@@ -252,16 +337,32 @@ pub const EXPORTS: &[HleExport] = &[
     mem::exp_api::MEM_FIND_CONTAIN_HEAP,
     mem::exp_api::MEM_CREATE_EXP_HEAP_EX,
     mem::exp_api::MEM_DESTROY_EXP_HEAP,
+    mem::exp_api::MEM_SET_ALLOC_MODE_FOR_EXP_HEAP,
+    mem::exp_api::MEM_GET_ALLOC_MODE_FOR_EXP_HEAP,
+    mem::exp_api::MEM_SET_GROUP_ID_FOR_EXP_HEAP,
+    mem::exp_api::MEM_GET_GROUP_ID_FOR_EXP_HEAP,
+    mem::exp_api::MEM_GET_GROUP_ID_FOR_M_BLOCK_EXP_HEAP,
+    mem::exp_api::MEM_GET_ALLOC_DIR_FOR_M_BLOCK_EXP_HEAP,
+    mem::exp_api::MEM_RESIZE_FOR_M_BLOCK_EXP_HEAP,
+    mem::exp_api::MEM_ADJUST_EXP_HEAP,
+    mem::exp_api::MEM_CHECK_EXP_HEAP,
+    mem::exp_api::MEM_CHECK_FOR_M_BLOCK_EXP_HEAP,
     mem::exp_api::MEM_ALLOC_FROM_EXP_HEAP_EX,
     mem::exp_api::MEM_FREE_TO_EXP_HEAP,
     mem::exp_api::MEM_GET_ALLOCATABLE_SIZE_FOR_EXP_HEAP_EX,
     mem::exp_api::MEM_GET_TOTAL_FREE_SIZE_FOR_EXP_HEAP,
     mem::exp_api::MEM_GET_SIZE_FOR_MBLOCK_EXP_HEAP,
+    mem::exp_api::MEM_VISIT_ALLOCATED_FOR_EXP_HEAP,
     mem::frm_api::MEM_CREATE_FRM_HEAP_EX,
     mem::frm_api::MEM_DESTROY_FRM_HEAP,
     mem::frm_api::MEM_ALLOC_FROM_FRM_HEAP_EX,
     mem::frm_api::MEM_FREE_TO_FRM_HEAP,
     mem::frm_api::MEM_GET_ALLOCATABLE_SIZE_FOR_FRM_HEAP_EX,
+    mem::frm_api::MEM_I_GET_FREE_START_FOR_FRM_HEAP,
+    mem::frm_api::MEM_I_GET_FREE_END_FOR_FRM_HEAP,
+    mem::exp_api::MEM_SET_FILL_VAL_FOR_HEAP,
+    mem::exp_api::MEM_GET_FILL_VAL_FOR_HEAP,
+    mem::exp_api::MEM_CREATE_USER_HEAP_HANDLE,
     mem::frm_api::MEM_RECORD_STATE_FOR_FRM_HEAP,
     mem::frm_api::MEM_FREE_BY_STATE_TO_FRM_HEAP,
     mem::frm_api::MEM_ADJUST_FRM_HEAP,
@@ -291,6 +392,8 @@ pub const EXPORTS: &[HleExport] = &[
     atomic::OS_OR_ATOMIC64,
     atomic::OS_COMPARE_AND_SWAP_ATOMIC64,
     atomic::OS_COMPARE_AND_SWAP_ATOMIC_EX64,
+    misc::OS_COPY_FROM_CLIPBOARD,
+    misc::CORE_INIT_DEFAULT_HEAP,
     misc::OS_BLOCK_THREADS_ON_EXIT,
     misc::OS_ENABLE_HOME_BUTTON_MENU,
     misc::OS_IS_HOME_BUTTON_MENU_ENABLED,
@@ -309,6 +412,8 @@ pub const EXPORTS: &[HleExport] = &[
     time::OS_GET_TICK,
     time::OS_GET_SYSTEM_TICK,
     time::OS_TICKS_TO_CALENDAR_TIME,
+    time::OS_CALENDAR_TIME_TO_TICKS,
+    time::FS_TIME_TO_CALENDAR_TIME,
 ];
 
 /// C runtime hook pointers default to a no-op function.
