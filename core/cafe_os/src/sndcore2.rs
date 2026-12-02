@@ -64,8 +64,9 @@ const MAX_CATCH_UP: u64 = 16;
 /// BotW at about 26 fps was heard with a regular click. A longer pause (loading, a
 /// debugger) starts over from now.
 const MAX_BEHIND: u64 = 100;
-/// Interleaved stereo samples kept for the host (about 200 ms).
-const MAX_QUEUED_OUTPUT: usize = 2 * 9600;
+/// Interleaved stereo samples kept for the host (500 ms). More than [`MAX_BEHIND`] mixed in
+/// one go after a stall, which a 200 ms limit cut off without a fade.
+const MAX_QUEUED_OUTPUT: usize = 2 * 24_000;
 
 mod vpb {
     pub const INDEX: u32 = 0x00;
@@ -173,6 +174,7 @@ pub struct AxState {
     /// AX frames skipped after long pauses (profiling).
     #[serde(default)]
     frames_skipped: u64,
+
     user_protection: u32,
     /// `AXSetDeviceUpsampleStage`, per device (TV, GamePad).
     #[serde(default)]
@@ -247,7 +249,7 @@ impl AxState {
                 let value = if third == 0 {
                     before
                 } else {
-                    f32::mul_add((at(channel, whole + 1) - before), third as f32 / 3.0, before)
+                    f32::mul_add(at(channel, whole + 1) - before, third as f32 / 3.0, before)
                 };
                 output.push(value as i16);
             }

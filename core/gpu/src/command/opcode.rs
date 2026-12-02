@@ -36,6 +36,14 @@ pub const MEM_WRITE: u8 = 0x3D;
 pub const SURFACE_SYNC: u8 = 0x43;
 pub const EVENT_WRITE: u8 = 0x46;
 pub const EVENT_WRITE_EOP: u8 = 0x47;
+/// Loads registers from a shadow copy in memory (Cemu's `LatteCP_itLoadReg`):
+/// `[address, wait for idle, (offset, count)...]`.
+pub const LOAD_CONFIG_REG: u8 = 0x60;
+pub const LOAD_CONTEXT_REG: u8 = 0x61;
+pub const LOAD_ALU_CONST: u8 = 0x62;
+pub const LOAD_LOOP_CONST: u8 = 0x64;
+pub const LOAD_RESOURCE: u8 = 0x65;
+pub const LOAD_SAMPLER: u8 = 0x66;
 pub const SET_CONFIG_REG: u8 = 0x68;
 pub const SET_CONTEXT_REG: u8 = 0x69;
 pub const SET_ALU_CONST: u8 = 0x6A;
@@ -44,6 +52,8 @@ pub const SET_LOOP_CONST: u8 = 0x6C;
 pub const SET_RESOURCE: u8 = 0x6D;
 pub const SET_SAMPLER: u8 = 0x6E;
 pub const SET_CTL_CONST: u8 = 0x6F;
+/// Context registers of every context; one context here, as in Cemu.
+pub const SET_ALL_CONTEXTS: u8 = 0x74;
 
 // Emulator-private opcodes (unused by hardware), emitted by the GX2 HLE for
 // operations whose real implementation lives in GPU microcode or the display

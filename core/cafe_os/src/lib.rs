@@ -51,6 +51,7 @@ pub mod nn_ac;
 pub mod nn_acp;
 pub mod nn_nfp;
 pub mod nn_nim;
+pub mod nsysnet;
 pub mod padscore;
 pub mod patches;
 pub mod proc_ui;
@@ -140,6 +141,15 @@ pub struct CafeOs {
     /// `nn_ndm`'s daemons.
     #[serde(default)]
     pub ndm: small_libs::NdmState,
+    /// `socket_lib_init` was called (`nsysnet`).
+    #[serde(default)]
+    pub socket_lib_ready: bool,
+    /// Guest buffer `inet_ntoa` returns, made on its first call.
+    #[serde(default)]
+    pub inet_ntoa_buffer: u32,
+    /// `NSSLCreateContext` contexts by handle.
+    #[serde(default)]
+    pub nssl_contexts: Vec<nsysnet::NsslContext>,
     /// The GamePad cameras the title created.
     #[serde(default)]
     pub camera: camera::CameraState,
@@ -216,6 +226,7 @@ impl CafeOs {
         registry.register_functions(nn_nim::EXPORTS);
         registry.register_functions(sysapp::EXPORTS);
         registry.register_functions(small_libs::EXPORTS);
+        registry.register_functions(nsysnet::EXPORTS);
         registry.register_functions(tcl::EXPORTS);
         registry.register_functions(sndcore2::EXPORTS);
         registry.register_functions(sndcore2::MIX_EXPORTS);
@@ -256,6 +267,9 @@ impl CafeOs {
             uds_workspace: None,
             sl_accessor: None,
             ndm: small_libs::NdmState::default(),
+            socket_lib_ready: false,
+            inet_ntoa_buffer: 0,
+            nssl_contexts: Vec::new(),
             camera: camera::CameraState::default(),
             erreula: erreula::ErrEulaState::default(),
             h264: h264::H264State::default(),

@@ -155,7 +155,7 @@ fn run(mut engine: Engine, jobs: &Receiver<Job>, shared: &Shared) {
     while let Ok(job) = jobs.recv() {
         let started = std::time::Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| match job {
-            Job::Submit { mut memory, words } => engine.submit(&mut memory, &words),
+            Job::Submit { mut memory, words } => engine.submit_threaded(&mut memory, &words),
             Job::CpuWrite { address, size } => {
                 engine.note_cpu_write(address, size);
                 Ok(())

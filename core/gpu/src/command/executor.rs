@@ -43,6 +43,99 @@ pub struct CpContext<'a> {
     pub latte: &'a mut Latte,
     /// GPU timestamp written by `EVENT_WRITE_EOP`.
     pub timestamp: u64,
+    /// Whether `WAIT_REG_MEM` and `MEM_SEMAPHORE` may wait for the CPU: only on a GPU
+    /// thread of its own. Run on the CPU's thread, a wait could never end.
+    pub can_wait: bool,
+}
+
+/// Longest a `WAIT_REG_MEM` or semaphore wait lasts before the GPU goes on anyway. Cemu waits
+/// without end; this only keeps a title that never writes the value (or an emulator being
+/// stopped) from hanging the GPU thread.
+const MAX_MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Waits until `ready` holds, as Cemu's command processor spins on guest memory: first
+/// spinning, then yielding, then sleeping a little. Returns whether it held in time.
+fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    for round in 0_u32.. {
+        if ready() {
+            return true;
+        }
+        if round < 64 {
+            std::hint::spin_loop();
+        } else if start.elapsed() < std::time::Duration::from_millis(1) {
+            std::thread::yield_now();
+        } else if start.elapsed() < MAX_MEMORY_WAIT {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+/// `WAIT_REG_MEM` (`GX2SetGPUFence`): the GPU waits until a word the CPU writes compares
+/// as asked, so it does not run ahead of what the title is still preparing. Ignoring it let
+/// the GPU read Breath of the Wild's water data before it was written (white water, most
+/// often with FPS++, whose fence asks for less).
+fn wait_reg_mem(memory: &Memory, body: &[u32], can_wait: bool) -> Result<(), GpuError> {
+    let [control, address, _, reference, mask, ..] = *body else { return Ok(()) };
+    // Waits on a register instead of memory are not used by GX2.
+    if control & 0x10 == 0 || !can_wait {
+        return Ok(());
+    }
+    let address = translate(address & !3)?;
+    let read = || {
+        let mut bytes = [0_u8; 4];
+        memory.read_bytes(address, &mut bytes).map(|()| u32::from_be_bytes(bytes) & mask)
+    };
+    read()?;
+    let compare = |value: u32| match control & 7 {
+        1 => value < reference,
+        2 => value <= reference,
+        3 => value == reference,
+        4 => value != reference,
+        5 => value >= reference,
+        6 => value > reference,
+        // 0 always, 7 never (Cemu goes on for both).
+        _ => true,
+    };
+    if !wait_until(|| read().is_ok_and(compare)) {
+        log::warn!(
+            "WAIT_REG_MEM at {address:08x} for {reference:#x} (op {}) timed out",
+            control & 7
+        );
+    }
+    Ok(())
+}
+
+/// `MEM_SEMAPHORE` (`GX2SetSemaphore`): signal adds one to the 64-bit count, wait takes one
+/// once it is above zero. Cemu keeps the count little-endian, as written here.
+fn mem_semaphore(memory: &mut Memory, body: &[u32], can_wait: bool) -> Result<(), GpuError> {
+    let [address, control, ..] = *body else { return Ok(()) };
+    let address = translate(address)?;
+    let mut bytes = [0_u8; 8];
+    memory.read_bytes(address, &mut bytes)?;
+    match (control >> 29) & 7 {
+        6 => {
+            let count = u64::from_le_bytes(bytes).wrapping_add(1);
+            memory.write_bytes(address, &count.to_le_bytes())?;
+        }
+        7 if can_wait => {
+            let shared = memory.share();
+            let count = || {
+                let mut bytes = [0_u8; 8];
+                shared.read_bytes(address, &mut bytes).map_or(0, |()| u64::from_le_bytes(bytes))
+            };
+            if !wait_until(|| count() != 0) {
+                log::warn!("MEM_SEMAPHORE wait at {address:08x} timed out");
+            }
+            let count = count().saturating_sub(1);
+            memory.write_bytes(address, &count.to_le_bytes())?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Counters for the debugger / status bar.
@@ -100,6 +193,27 @@ impl CommandProcessor {
                 Packet::Type2 => {}
                 Packet::Type3 { opcode, body } => self.type3(opcode, body, ctx, depth)?,
             }
+        }
+        Ok(())
+    }
+
+    /// `LOAD_*_REG`/`LOAD_*_CONST`: registers read from their shadow in guest memory, run
+    /// after run, as Cemu's `LatteCP_itLoadReg`.
+    fn load_registers(
+        &mut self,
+        space: u32,
+        body: &[u32],
+        memory: &Memory,
+    ) -> Result<(), GpuError> {
+        let [address, _wait_for_idle, runs @ ..] = body else { return Ok(()) };
+        let mut shadow = translate(address & !3)?;
+        for &[offset, count] in runs.as_chunks::<2>().0 {
+            let mut bytes = vec![0_u8; count as usize * 4];
+            memory.read_bytes(shadow, &mut bytes)?;
+            let values: Vec<u32> =
+                bytes.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b)).collect();
+            self.regs.set_range(space + offset, &values);
+            shadow = shadow.wrapping_add(count * 4);
         }
         Ok(())
     }
@@ -184,17 +298,25 @@ impl CommandProcessor {
             | opcode::CONTEXT_CONTROL
             | opcode::SURFACE_SYNC
             | opcode::EVENT_WRITE
-            | opcode::WAIT_REG_MEM
-            | opcode::MEM_SEMAPHORE
             | opcode::SET_PREDICATION
             | opcode::HLE_BEGIN_OCCLUSION_QUERY => {}
+            opcode::WAIT_REG_MEM => wait_reg_mem(ctx.memory, body, ctx.can_wait)?,
+            opcode::MEM_SEMAPHORE => mem_semaphore(ctx.memory, body, ctx.can_wait)?,
             opcode::HLE_END_OCCLUSION_QUERY => {
                 if let Some(query) = body.first() {
                     end_occlusion_query(ctx.memory, *query)?;
                 }
             }
             opcode::SET_CONFIG_REG => self.set_registers(base::CONFIG, body),
-            opcode::SET_CONTEXT_REG => self.set_registers(base::CONTEXT, body),
+            opcode::SET_CONTEXT_REG | opcode::SET_ALL_CONTEXTS => {
+                self.set_registers(base::CONTEXT, body);
+            }
+            opcode::LOAD_CONFIG_REG => self.load_registers(base::CONFIG, body, ctx.memory)?,
+            opcode::LOAD_CONTEXT_REG => self.load_registers(base::CONTEXT, body, ctx.memory)?,
+            opcode::LOAD_ALU_CONST => self.load_registers(base::ALU_CONST, body, ctx.memory)?,
+            opcode::LOAD_LOOP_CONST => self.load_registers(base::LOOP_CONST, body, ctx.memory)?,
+            opcode::LOAD_RESOURCE => self.load_registers(base::RESOURCE, body, ctx.memory)?,
+            opcode::LOAD_SAMPLER => self.load_registers(base::SAMPLER, body, ctx.memory)?,
             opcode::SET_ALU_CONST => self.set_registers(base::ALU_CONST, body),
             opcode::SET_BOOL_CONST => self.set_registers(base::BOOL_CONST, body),
             opcode::SET_LOOP_CONST => self.set_registers(base::LOOP_CONST, body),
@@ -351,7 +473,12 @@ impl CommandProcessor {
             }
             other => {
                 self.stats.unknown_opcodes += 1;
-                log::trace!("unhandled PM4 opcode {other:#04x}");
+                // Once per opcode: an opcode Cemu handles and this does not shows up here.
+                static WARNED: [std::sync::atomic::AtomicBool; 256] =
+                    [const { std::sync::atomic::AtomicBool::new(false) }; 256];
+                if !WARNED[usize::from(other)].swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("unhandled PM4 opcode {other:#04x}");
+                }
             }
         }
         Ok(())
@@ -405,10 +532,73 @@ mod tests {
             interrupts: &mut interrupts,
             latte: &mut latte,
             timestamp: 9,
+            can_wait: false,
         };
         let mut cp = CommandProcessor::default();
         cp.execute(&words, &mut ctx).unwrap();
         assert_eq!(cp.regs.get(base::CONFIG + 0x10), 0xABCD);
+    }
+
+    /// Runs `words` with nothing else to do, on a GPU thread of its own if `can_wait`.
+    fn run(memory: &mut Memory, words: &[u32], can_wait: bool) -> CommandProcessor {
+        let (mut display, mut interrupts, mut latte) =
+            (Display::default(), PendingInterrupts::default(), Latte::default());
+        let mut ctx = CpContext {
+            memory,
+            display: &mut display,
+            interrupts: &mut interrupts,
+            latte: &mut latte,
+            timestamp: 0,
+            can_wait,
+        };
+        let mut cp = CommandProcessor::default();
+        cp.execute(words, &mut ctx).unwrap();
+        cp
+    }
+
+    /// Intent: `LOAD_CONTEXT_REG` fills registers from their shadow in memory, run after
+    /// run, as Cemu's `LatteCP_itLoadReg`.
+    #[test]
+    fn load_registers_read_their_shadow() {
+        let mut memory = memory();
+        let shadow = MEM2.start + 0x2000;
+        for (i, value) in [0x11, 0x22, 0x33].into_iter().enumerate() {
+            memory.write_u32(shadow + 4 * i as u32, value).unwrap();
+        }
+        let physical = wiiu_mem_addr::effective_to_physical(shadow).unwrap();
+        let words = [type3_header(opcode::LOAD_CONTEXT_REG, 6), physical, 0, 0x10, 2, 0x40, 1];
+
+        let cp = run(&mut memory, &words, false);
+        assert_eq!(cp.regs.get(base::CONTEXT + 0x10), 0x11);
+        assert_eq!(cp.regs.get(base::CONTEXT + 0x11), 0x22);
+        assert_eq!(cp.regs.get(base::CONTEXT + 0x40), 0x33);
+    }
+
+    /// Intent: `WAIT_REG_MEM` waits for the CPU's word on a GPU thread, and the CPU writing
+    /// it lets the GPU go on; on the CPU's own thread it cannot wait and goes on at once.
+    #[test]
+    fn wait_reg_mem_waits_for_the_cpu() {
+        let mut memory = memory();
+        let fence = MEM2.start + 0x3000;
+        let physical = wiiu_mem_addr::effective_to_physical(fence).unwrap();
+        // GEQUAL 5 on the whole word.
+        let words = [type3_header(opcode::WAIT_REG_MEM, 6), 0x15, physical | 2, 0, 5, !0, 0xA];
+
+        let start = std::time::Instant::now();
+        run(&mut memory, &words, false);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+
+        let mut cpu = memory.share();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            cpu.write_u32(fence, 5).unwrap();
+        });
+        let start = std::time::Instant::now();
+        run(&mut memory, &words, true);
+        let waited = start.elapsed();
+        writer.join().unwrap();
+        assert!(waited >= std::time::Duration::from_millis(25), "{waited:?}");
+        assert!(waited < MAX_MEMORY_WAIT, "{waited:?}");
     }
 
     #[test]
@@ -439,6 +629,7 @@ mod tests {
             interrupts: &mut interrupts,
             latte: &mut latte,
             timestamp: 0,
+            can_wait: false,
         };
         CommandProcessor::default().execute(&words, &mut ctx).unwrap();
 

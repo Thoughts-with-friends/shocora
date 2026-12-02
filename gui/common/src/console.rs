@@ -196,6 +196,8 @@ struct Profile {
     render_wait: Duration,
     audio_samples: u64,
     audio_peak: i16,
+    /// Host output underruns and skips so far ([`crate::audio::AudioOutput::glitches`]).
+    audio_glitches: (u64, u64),
 }
 
 const PROFILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -209,6 +211,7 @@ impl Profile {
             render_wait: Duration::ZERO,
             audio_samples: 0,
             audio_peak: 0,
+            audio_glitches: (0, 0),
         }
     }
 
@@ -243,7 +246,12 @@ impl Profile {
             self.audio_samples as f64 / secs,
             self.audio_peak,
         );
-        log::info!("[profile]   sound: {}", emulator.sound_summary());
+        log::info!(
+            "[profile]   sound: {} | host output: {} underruns, {} skips since start",
+            emulator.sound_summary(),
+            self.audio_glitches.0,
+            self.audio_glitches.1
+        );
         let ax: Vec<String> = emulator
             .hle_profile(usize::MAX)
             .into_iter()
@@ -257,7 +265,9 @@ impl Profile {
         for (name, calls, nanos) in emulator.hle_slowest(8) {
             log::info!("[profile]   {name}: {calls} calls, {:.0} ms total", nanos as f64 / 1e6);
         }
+        let glitches = self.audio_glitches;
         *self = Self::new(&stats);
+        self.audio_glitches = glitches;
     }
 }
 
@@ -373,6 +383,9 @@ impl EmuThread {
             profile.audio(&sound);
         }
         self.audio.push(&sound);
+        if let Some(profile) = &mut self.profile {
+            profile.audio_glitches = self.audio.glitches();
+        }
         if let Some(tap) = self.audio_tap.as_ref().filter(|_| !sound.is_empty()) {
             let _ = tap.try_send(sound);
         }

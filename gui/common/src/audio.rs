@@ -20,10 +20,14 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
-/// Stereo frames kept queued (about 60 ms at 48 kHz); playback starts at this level.
-const TARGET_FRAMES: usize = 2880;
-/// Stereo frames queued before the oldest are skipped (about 250 ms).
-const MAX_FRAMES: usize = 12_000;
+/// Stereo frames kept queued (100 ms at 48 kHz); playback starts at this level. 60 ms ran
+/// dry whenever the emulation thread waited on the renderer a little longer, and BotW in the
+/// field was heard cutting out ("プツン"); replaying a headless run's arrival times, 100 ms
+/// ran dry a fifth as often.
+const TARGET_FRAMES: usize = 4800;
+/// Stereo frames queued before the oldest are skipped (500 ms). Above the guest's catch-up
+/// of up to 300 ms after a stall, so making that up is not cut away as well.
+const MAX_FRAMES: usize = 24_000;
 /// Stereo frames over which a skip crossfades (10 ms). After a stall the guest mixes up to
 /// 300 ms at once; cutting the oldest away was a jump in the waveform, heard as a crackle
 /// when Xenoblade X opened its menus.
@@ -59,6 +63,10 @@ struct Fifo {
     samples: VecDeque<i16>,
     /// Stereo frames ever pushed, to measure how fast they arrive.
     pushed: u64,
+    /// Times the queue ran dry while playing (each one a gap in the sound).
+    underruns: u64,
+    /// Times too much was queued and skipped (see [`Playback::skip_excess`]).
+    skips: u64,
 }
 
 type Queue = Arc<Mutex<Fifo>>;
@@ -155,14 +163,13 @@ impl Playback {
             self.playing = true;
         }
         if !self.playing {
-            // Out of samples: a fade instead of a step to a held value.
-            self.previous = self.previous.map(|sample| sample * FADE_OUT);
+            // Out of samples: the last value fades out. Setting the gain straight to 0
+            // here cut the sound off within one frame, heard as a click ("プツン") every
+            // time the queue ran dry; coming back fades in from wherever the gain is.
             self.current = self.previous;
+            self.gain *= FADE_OUT;
 
-            let gain = self.gain;
-            self.gain = 0.0;
-
-            return self.previous.map(|sample| sample * gain);
+            return self.previous.map(|sample| sample * self.gain);
         }
         self.phase += step;
 
@@ -202,10 +209,10 @@ impl Playback {
 
     /// With far too much queued, skips back to the target level: the frames that would
     /// have come next fade into the ones after the gap.
-    fn skip_excess(&mut self, queue: &mut VecDeque<i16>) {
+    fn skip_excess(&mut self, queue: &mut VecDeque<i16>) -> bool {
         let queued = queue.len() / 2;
         if queued <= MAX_FRAMES || self.skipped_at < self.skipped.len() {
-            return;
+            return false;
         }
         self.skipped = queue
             .drain(..SKIP_FADE_FRAMES * 2)
@@ -218,6 +225,7 @@ impl Playback {
         self.skipped_at = 0;
         let excess = (queue.len() / 2).saturating_sub(TARGET_FRAMES);
         queue.drain(..excess * 2);
+        true
     }
 
     /// Fills a device buffer of interleaved frames.
@@ -231,13 +239,19 @@ impl Playback {
     ) {
         let arrived = queue.pushed - self.pushed_seen;
         self.pushed_seen = queue.pushed;
-        self.skip_excess(&mut queue.samples);
+        if self.skip_excess(&mut queue.samples) {
+            queue.skips += 1;
+        }
 
         let frames = data.len() / channels.max(1);
         let step = self.adjusted_step(frames, arrived, queue.samples.len() / 2);
 
         for frame in data.chunks_mut(channels) {
+            let was_playing = self.playing;
             let stereo = self.next_frame(&mut queue.samples, step);
+            if was_playing && !self.playing {
+                queue.underruns += 1;
+            }
             for (channel, slot) in frame.iter_mut().enumerate() {
                 *slot = convert(stereo[channel.min(1)] * gain);
             }
@@ -312,6 +326,12 @@ impl AudioOutput {
         };
         stream.play()?;
         Ok(stream)
+    }
+
+    /// Times the sound ran dry and times too much was queued and skipped, since opening.
+    pub fn glitches(&self) -> (u64, u64) {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        (queue.underruns, queue.skips)
     }
 
     /// Appends interleaved stereo samples.
@@ -414,9 +434,11 @@ mod tests {
         }
         assert!(!playback.playing);
 
-        let first = playback.next_frame(&mut queue, 1.0)[0];
-        let later = (0..1000).fold(first, |_, _| playback.next_frame(&mut queue, 1.0)[0]);
-        assert!(first > 0.4 && later < 0.01, "{first} then {later}");
+        let output: Vec<f32> = (0..1000).map(|_| playback.next_frame(&mut queue, 1.0)[0]).collect();
+        let largest = output.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(output[0] > 0.4 && output[999] < 0.01, "{} then {}", output[0], output[999]);
+        // No cut: the fade takes many frames (it was one, heard as a click).
+        assert!(largest < 0.01, "{largest}");
     }
 
     /// Intent: the rate follows a title running slow, within the limit.

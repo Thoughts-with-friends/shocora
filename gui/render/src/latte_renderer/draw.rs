@@ -215,7 +215,7 @@ impl LatteRenderer {
         let reusable = self.feedback_copies.get(&bound.key).is_some_and(|texture| {
             texture.size() == size && texture.dimension() == wgpu::TextureDimension::D2
         });
-        let synced = self.feedback_sync.get(&bound.key).filter(|sync| {
+        let synced = self.feedback_sync.get(&bound.key).copied().filter(|sync| {
             reusable
                 && sync.surface_id == surface_id
                 && sync.level == level

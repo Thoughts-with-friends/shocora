@@ -142,6 +142,14 @@ fn errno_address(ctx: &HleContext<'_>) -> Option<u32> {
 
 #[hle_export(lib = "coreinit", name = "__gh_set_errno")]
 fn gh_set_errno(ctx: &mut HleContext<'_>, value: u32) -> Result<(), HleError> {
+    set_errno(ctx, value)
+}
+
+/// Sets the running thread's `errno` (Cemu's `coreinit::__gh_set_errno`).
+///
+/// # Errors
+/// Fails if the thread's block cannot be written.
+pub(crate) fn set_errno(ctx: &mut HleContext<'_>, value: u32) -> Result<(), HleError> {
     match errno_address(ctx) {
         Some(address) => ctx.memory.write_u32(address, value)?,
         None => ctx.os.coreinit.errno = value,
@@ -151,6 +159,14 @@ fn gh_set_errno(ctx: &mut HleContext<'_>, value: u32) -> Result<(), HleError> {
 
 #[hle_export(lib = "coreinit", name = "__gh_get_errno")]
 fn gh_get_errno(ctx: &mut HleContext<'_>) -> Result<u32, HleError> {
+    get_errno(ctx)
+}
+
+/// The running thread's `errno` (Cemu's `coreinit::__gh_get_errno`).
+///
+/// # Errors
+/// Fails if the thread's block cannot be read.
+pub(crate) fn get_errno(ctx: &HleContext<'_>) -> Result<u32, HleError> {
     match errno_address(ctx) {
         Some(address) => Ok(ctx.memory.read_u32(address)?),
         None => Ok(ctx.os.coreinit.errno),

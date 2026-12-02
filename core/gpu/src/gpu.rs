@@ -110,6 +110,24 @@ impl Engine {
     /// # Errors
     /// Fails on malformed packets or accesses outside guest memory.
     pub fn submit(&mut self, memory: &mut Memory, words: &[u32]) -> Result<(), GpuError> {
+        self.submit_with(memory, words, false)
+    }
+
+    /// [`Self::submit`] on a GPU thread of its own, where the command buffer may wait for
+    /// the CPU (`WAIT_REG_MEM`, `MEM_SEMAPHORE`).
+    ///
+    /// # Errors
+    /// As [`Self::submit`].
+    pub fn submit_threaded(&mut self, memory: &mut Memory, words: &[u32]) -> Result<(), GpuError> {
+        self.submit_with(memory, words, true)
+    }
+
+    fn submit_with(
+        &mut self,
+        memory: &mut Memory,
+        words: &[u32],
+        can_wait: bool,
+    ) -> Result<(), GpuError> {
         self.latte.apply_readbacks(memory);
         self.timestamp += 1;
         let mut ctx = CpContext {
@@ -118,6 +136,7 @@ impl Engine {
             interrupts: &mut self.interrupts,
             latte: &mut self.latte,
             timestamp: self.timestamp,
+            can_wait,
         };
         self.cp.execute(words, &mut ctx)
     }
