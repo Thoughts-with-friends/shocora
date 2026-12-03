@@ -315,3 +315,43 @@ fn matches_the_interpreter() {
     assert_eq!(bus.0.mem[0x2000..0x2040], reference_bus.mem[0x2000..0x2040]);
     assert!(state.fpr[3] != Fpr::default());
 }
+
+/// Intent: a conditional branch on a field an integer compare just set takes the compare's
+/// own condition (`known_cr_bit`), and a CR write in between is not skipped over.
+/// Pass: every branch, taken or not, and the CR match the interpreter for signed, unsigned
+/// and immediate compares over edge values.
+#[test]
+fn branches_on_fresh_compares_match_the_interpreter() {
+    // bc BO, BI, +8: skips the `addi` after it when taken.
+    let bc = |bo: u32, bi: u32| (16 << 26) | (bo << 21) | (bi << 16) | 8;
+    let mut program = Vec::new();
+    let mut counter = 10;
+    let mut checks = |program: &mut Vec<u32>, field: u32| {
+        for bit in 0..3 {
+            for bo in [12, 4] {
+                program.push(bc(bo, field * 4 + bit));
+                program.push(d(14, counter, counter, 1)); // addi rN, rN, 1
+                counter += 1;
+            }
+        }
+    };
+    program.push(x(31, 0, 3, 4, 0, false)); // cmpw cr0, r3, r4
+    checks(&mut program, 0);
+    program.push(x(31, 6 << 2, 3, 4, 32, false)); // cmplw cr6, r3, r4
+    checks(&mut program, 6);
+    program.push(d(11, 1 << 2, 3, -5)); // cmpwi cr1, r3, -5
+    checks(&mut program, 1);
+    program.push(x(31, 0, 3, 4, 0, false)); // cmpw cr0, r3, r4
+    program.push((19 << 26) | (2 << 21) | (2 << 16) | (2 << 11) | (193 << 1)); // crxor 2, 2, 2
+    program.push(bc(12, 2)); // beq: must see the cleared EQ
+    program.push(d(14, 31, 31, 1));
+    program.push(encode_hle_call(6));
+    program.push(INSTR_BLR);
+    let pairs = [(0, 0), (1, 2), (2, 1), (-1, 1), (1, -1), (-5, -5), (i32::MIN, i32::MAX), (-6, 3)];
+    for (a, b) in pairs {
+        assert_same_as_interpreter(&program, |_, state| {
+            state.gpr[3] = a.cast_unsigned();
+            state.gpr[4] = b.cast_unsigned();
+        });
+    }
+}

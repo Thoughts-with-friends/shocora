@@ -310,6 +310,7 @@ impl Worker {
                 edges: Vec::new(),
                 stubs: Vec::new(),
                 upward: vec![0; job.leaders.len()],
+                cr_compares: [None; 8],
             };
             let mut open = false;
             for (index, &(address, op, i)) in job.instructions.iter().enumerate() {

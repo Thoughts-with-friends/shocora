@@ -172,6 +172,11 @@ struct Emit<'a, 'b> {
     /// Per leader: the registers its block reads before it writes them, so with the value it
     /// was entered with. The stubs' write-backs are added in [`Self::finish_stubs`].
     upward: Vec<Mask>,
+    /// Per CR field: the integer compare that set it last, as `(cr, a, b, signed)` with the
+    /// CR value it produced. While CR still holds that value, a branch on the field compares
+    /// `a` and `b` itself instead of extracting the bit: one `cmp`/`jcc` instead of a chain
+    /// of `setcc`, shifts and ORs on every `cmpwi`/`bc` pair.
+    cr_compares: [Option<(Value, Value, Value, bool)>; 8],
 }
 
 fn flags() -> MemFlagsData {

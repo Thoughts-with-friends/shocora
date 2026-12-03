@@ -27,8 +27,9 @@
     clippy::cast_precision_loss
 )]
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
+use foldhash::HashMap;
 use wiiu_memory::Memory;
 use xxhash_rust::xxh3::xxh3_64;
 

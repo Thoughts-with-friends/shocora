@@ -171,18 +171,62 @@ impl std::fmt::Debug for Emulator {
 /// Asks Windows for 1 ms timers, as Cemu does: by default a wait with a timeout (an idle core
 /// looking for sleeps and alarms that are due) lasts up to 15.6 ms, which late-wakes guest
 /// threads by whole frames. Once per process; elsewhere timers are fine already.
+///
+/// Windows 11 ignores that request for a process it power-throttles (EcoQoS: a process
+/// without the foreground window, such as one started from a terminal in the background or
+/// a minimised one), and Breath of the Wild's idle core 0 then overslept by 8–16 ms some
+/// 200 times every 10 s. So the process also opts out of that throttling.
 fn fine_timers() {
     #[cfg(windows)]
     {
+        #[repr(C)]
+        struct PowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        const THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+        const THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
         #[link(name = "winmm")]
         unsafe extern "system" {
             fn timeBeginPeriod(period: u32) -> u32;
         }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetProcessInformation(
+                process: isize,
+                class: i32,
+                information: *const core::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
         static ONCE: std::sync::Once = std::sync::Once::new();
-        // SAFETY: a plain Win32 call without pointers; the period is never ended, which the
-        // system does itself when the process exits.
-        ONCE.call_once(|| unsafe {
-            timeBeginPeriod(1);
+        ONCE.call_once(|| {
+            // Neither slowed down nor held to the default timer resolution: the state mask
+            // turns off what the control mask names.
+            let state = PowerThrottlingState {
+                version: 1,
+                control_mask: THROTTLING_EXECUTION_SPEED | THROTTLING_IGNORE_TIMER_RESOLUTION,
+                state_mask: 0,
+            };
+            // SAFETY: `state` lives across the call and its size is passed with it; the
+            // pseudo handle of the current process needs no closing. A failure (Windows
+            // before 10) leaves the process as it was.
+            unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    PROCESS_POWER_THROTTLING,
+                    std::ptr::from_ref(&state).cast(),
+                    size_of::<PowerThrottlingState>() as u32,
+                );
+            }
+            // SAFETY: a plain Win32 call without pointers; the period is never ended, which
+            // the system does itself when the process exits.
+            unsafe {
+                timeBeginPeriod(1);
+            }
         });
     }
 }

@@ -177,9 +177,12 @@ impl Emit<'_, '_> {
             self.b.ins().icmp_imm_s(cc, decremented, 0)
         });
         let cond_ok = (bo & 0b10000 == 0).then(|| {
+            let want = bo & 0b01000 != 0;
+            if let Some(known) = self.known_cr_bit(bi, want) {
+                return known;
+            }
             let bit = self.cr_bit(bi);
-            let want = i64::from(bo & 0b01000 != 0);
-            self.b.ins().icmp_imm_s(IntCC::Equal, bit, want)
+            self.b.ins().icmp_imm_s(IntCC::Equal, bit, i64::from(want))
         });
         match (ctr_ok, cond_ok) {
             (Some(a), Some(b)) => Some(self.b.ins().band(a, b)),

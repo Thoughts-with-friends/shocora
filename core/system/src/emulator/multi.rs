@@ -71,6 +71,8 @@ const GPU_POLL: Duration = Duration::from_micros(100);
 /// Closer to the frame deadline than this, an idle core spins instead of sleeping: a host
 /// sleep may wake a timer tick late and hold up the vertical blank.
 const SLEEP_FLOOR: Duration = Duration::from_micros(2000);
+/// How long an idle core spins, waiting for a wake-up, before it sleeps.
+const IDLE_SPIN_MICROS: u64 = 200;
 /// Turns of a core's loop between looks at the clock for the vertical blank.
 const DEADLINE_TURNS: u32 = 16;
 /// Guest instructions in one turn after which the next turn looks at the clock anyway: sixteen
@@ -691,9 +693,30 @@ fn find_work(
         (spin_until_woken(&setup.shared.woken[core as usize], started + asked), asked)
     } else {
         let wait = (remaining - SLEEP_FLOOR).min(look);
-        let timed_out = setup.shared.wake[core as usize]
-            .wait_timeout(machine, wait)
-            .map_or(true, |(_, result)| result.timed_out());
+        let woken = &setup.shared.woken[core as usize];
+        // Spin a little before sleeping: guest threads hand work to each other across cores
+        // many times a frame, and waking a sleeping host thread took long enough that
+        // Breath of the Wild ran 15 fps where every core spinning gave 22.
+        let spin_for = idle_spin().min(wait);
+        let machine = if spin_for.is_zero() {
+            Some(machine)
+        } else {
+            drop(machine);
+            if spin_until_woken(woken, started + spin_for) {
+                let machine = setup.shared.lock(core);
+                // A wake between the spin and the lock left its flag: no sleeping then.
+                (!woken.swap(false, Ordering::Acquire)).then_some(machine)
+            } else {
+                None
+            }
+        };
+        let timed_out = machine.is_some_and(|machine| {
+            let timed_out = setup.shared.wake[core as usize]
+                .wait_timeout(machine, wait - spin_for)
+                .map_or(true, |(_, result)| result.timed_out());
+            woken.store(false, Ordering::Release);
+            timed_out
+        });
         (timed_out, wait)
     };
     report.waits += 1;
@@ -708,6 +731,18 @@ fn find_work(
     report.note_step(setup.profile.then_some(started), setup.deadline, StepKind::Idle, 20 + core);
 
     Ok((false, timed_out))
+}
+
+/// How long an idle core spins before it sleeps (`SHOCORA_IDLE_SPIN_US` overrides it).
+fn idle_spin() -> Duration {
+    static SPIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| {
+        let micros = std::env::var("SHOCORA_IDLE_SPIN_US")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(IDLE_SPIN_MICROS);
+        Duration::from_micros(micros)
+    })
 }
 
 /// Diagnostic: every idle core spins instead of sleeping (`SHOCORA_SPIN_ALL`).

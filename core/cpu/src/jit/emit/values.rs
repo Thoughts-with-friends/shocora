@@ -406,6 +406,27 @@ impl Emit<'_, '_> {
         let so = self.so();
         let value = self.compare_field(lt, gt, eq, so);
         self.set_cr_field(field, value);
+        let cr = self.cr();
+        self.cr_compares[field] = Some((cr, a, b, signed));
+    }
+
+    /// CR bit `bit` (LT, GT or EQ of a field an integer compare set, CR unchanged since) as
+    /// the compare itself: `want` is the value the bit must have.
+    pub(super) fn known_cr_bit(&mut self, bit: usize, want: bool) -> Option<Value> {
+        let (field, which) = (bit / 4, bit % 4);
+        let (cr_then, a, b, signed) = self.cr_compares[field]?;
+        if which == 3 || self.cr() != cr_then {
+            return None;
+        }
+        let cc = match (which, signed) {
+            (0, true) => IntCC::SignedLessThan,
+            (0, false) => IntCC::UnsignedLessThan,
+            (1, true) => IntCC::SignedGreaterThan,
+            (1, false) => IntCC::UnsignedGreaterThan,
+            _ => IntCC::Equal,
+        };
+        let cc = if want { cc } else { cranelift_codegen::ir::condcodes::CondCode::complement(cc) };
+        Some(self.b.ins().icmp(cc, a, b))
     }
 
     pub(super) fn update_cr0(&mut self, result: Value) {
