@@ -267,8 +267,8 @@ impl Worker {
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
             b.seal_block(entry);
-            let (state, memory, helper_context) =
-                (b.block_params(entry)[0], b.block_params(entry)[1], b.block_params(entry)[2]);
+            // The second parameter, guest memory, is read from the pinned register instead.
+            let (state, helper_context) = (b.block_params(entry)[0], b.block_params(entry)[2]);
             // What the entry loads is only known once the region is translated.
             let prologue = b.create_block();
             b.ins().jump(prologue, &[]);
@@ -294,7 +294,6 @@ impl Worker {
             let mut emit = Emit {
                 b: &mut b,
                 state,
-                memory,
                 helper_context,
                 interpret: job.helper as i64,
                 interpret_sig,

@@ -273,6 +273,20 @@ struct JitState {
     first_reach: Reach,
     compiled_blocks: u64,
     compile_nanos: u64,
+    counters_out: JitCounters,
+}
+
+/// What became of translations (profiling).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JitCounters {
+    /// Optimized regions installed.
+    pub optimized: u64,
+    /// Host time spent on optimizing jobs (part of the whole translating time).
+    pub optimize_nanos: u64,
+    /// Invalidations of translated code (`ICInvalidateRange`, code patches).
+    pub invalidations: u64,
+    /// Finished translations dropped because code was invalidated while they were made.
+    pub dropped: u64,
 }
 
 // SAFETY: the module's raw code pointers are only handed out under the `Jit`'s lock.
@@ -316,8 +330,13 @@ fn compile_enter(module: &mut JITModule, isa: &OwnedTargetIsa) -> EnterFn {
         b.seal_block(entry);
         let params = b.block_params(entry).to_vec();
         let block = b.import_signature(block_signature(pointer));
+        // The blocks find guest memory in the pinned register (r15), which the caller expects
+        // back as it was: the system's convention saves it, the blocks' does not.
+        let saved = b.ins().get_pinned_reg(pointer);
+        b.ins().set_pinned_reg(params[1]);
         let call = b.ins().call_indirect(block, params[3], &params[..3]);
         let stop = b.inst_results(call)[0];
+        b.ins().set_pinned_reg(saved);
         b.ins().return_(&[stop]);
         b.finalize(isa.frontend_config());
     }
@@ -377,6 +396,8 @@ fn host_isa(level: &str) -> OwnedTargetIsa {
     flags.set("is_pic", "false").expect("known flag");
     // Cranelift's tail calls rely on them.
     flags.set("preserve_frame_pointers", "true").expect("known flag");
+    // Guest memory's base stays in a register of its own (see `compile_enter`).
+    flags.set("enable_pinned_reg", "true").expect("known flag");
     let verify = if cfg!(debug_assertions) { "true" } else { "false" };
     flags.set("enable_verifier", verify).expect("known flag");
     cranelift_native::builder()

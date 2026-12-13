@@ -83,6 +83,9 @@ pub const HLE_SET_TARGET: u8 = 0xE5;
 pub const HLE_BEGIN_OCCLUSION_QUERY: u8 = 0xFA;
 /// `[GX2Query address]`: an occlusion query ends; the result is written to the query.
 pub const HLE_END_OCCLUSION_QUERY: u8 = 0xFB;
+/// `[0]`: `GX2DrawDone` reads back the linear targets drawn so far before the GPU goes on
+/// (Cemu's `IT_HLE_SYNC_ASYNC_OPERATIONS`).
+pub const HLE_SYNC_READBACKS: u8 = 0xFC;
 
 /// `flags` of [`HLE_CLEAR`].
 pub mod clear {

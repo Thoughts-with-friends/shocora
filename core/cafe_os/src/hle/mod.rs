@@ -128,6 +128,9 @@ fn call(ctx: &mut HleContext<'_>, index: u32) -> HleResult {
     }
     let (lr, arg) = (ctx.cpu.lr, ctx.cpu.gpr[3]);
     let result = call_entry(ctx, index);
+    if ctx.os.registry.is_traced(index) {
+        log::info!("  {} -> {:#x}", ctx.os.registry.name_of(index), ctx.cpu.gpr[3]);
+    }
     ctx.os.registry.record_trace(index, lr, arg, ctx.cpu.gpr[3]);
     result
 }

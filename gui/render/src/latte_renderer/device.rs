@@ -9,6 +9,9 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
             | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
             | wgpu::Features::DEPTH32FLOAT_STENCIL8
             | wgpu::Features::FLOAT32_FILTERABLE
+            // Blending into 32-bit float targets, as Cemu's Vulkan does: Breath of the Wild
+            // adds points up in 8x8 RGBA32F targets the CPU reads back.
+            | wgpu::Features::FLOAT32_BLENDABLE
             | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
             | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | wgpu::Features::DEPTH_CLIP_CONTROL

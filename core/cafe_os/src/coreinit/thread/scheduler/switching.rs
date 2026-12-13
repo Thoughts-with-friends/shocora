@@ -158,7 +158,11 @@ impl Scheduler {
     pub(super) fn runnable(&self, record: &ThreadRecord, memory: &Memory, now: u64) -> bool {
         match record.state {
             ThreadState::Ready | ThreadState::Running => true,
-            ThreadState::Waiting(wait) => self.wait_satisfied(wait, memory, now),
+            // A thread suspended while it waited stays off the cores when the wait ends,
+            // until it is resumed (Cemu's `__OSAddReadyThreadToRunQueue`).
+            ThreadState::Waiting(wait) => {
+                record.suspend_count == 0 && self.wait_satisfied(wait, memory, now)
+            }
             ThreadState::Suspended | ThreadState::Moribund => false,
         }
     }
@@ -321,8 +325,8 @@ impl Scheduler {
                 format!(
                     "{address:#010x} core {} prio {} slices {} {:?}{owner} pc {:#010x} lr {:#010x}",
                     t.context.core_id(),
-                    t.slices,
                     t.priority,
+                    t.slices,
                     t.state,
                     t.context.pc,
                     t.context.lr

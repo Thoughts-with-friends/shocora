@@ -434,6 +434,13 @@ impl LatteRenderer {
         self.screens.clone()
     }
 
+    /// The device and queue, for tools reading the screens while the renderer runs on a
+    /// thread of its own.
+    #[inline]
+    pub fn device_queue(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.device.clone(), self.queue.clone())
+    }
+
     /// Reports when video memory runs out, while the renderer runs.
     #[inline]
     pub fn memory_watch(&self) -> MemoryWatch {

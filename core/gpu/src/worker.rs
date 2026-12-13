@@ -34,7 +34,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, Sender, TrySendError},
     },
     time::Duration,
 };
@@ -51,6 +51,13 @@ use crate::{
 const MAX_FRAMES_AHEAD: usize = 2;
 /// A wait looks again this often whether the GPU thread is still there.
 const WAIT_CHECK: Duration = Duration::from_millis(100);
+/// Longest the GPU thread waits for the readbacks `GX2DrawDone` asked for. The renderer
+/// answers within a few frames; a renderer that stopped must not hold the GPU forever.
+const READBACK_WAIT: Duration = Duration::from_secs(1);
+
+/// Where render commands go when the GPU thread hands them over itself: the render thread's
+/// queue. `GX2DrawDone` needs the renderer to have the commands before it can read back.
+pub type RenderSink = std::sync::mpsc::SyncSender<Vec<RenderCommand>>;
 
 /// Work for the GPU thread, done in the order it was given.
 enum Job {
@@ -67,8 +74,11 @@ struct Shared {
     retired_changed: Condvar,
     /// The same, for the thread scheduler, which looks without waiting.
     retired_now: Arc<AtomicU64>,
-    /// Render commands produced and not yet taken by the front end.
+    /// Render commands produced and not yet taken by the front end. Held while a batch is
+    /// handed to the renderer, so batches reach it in order whoever hands them over.
     commands: Mutex<Vec<RenderCommand>>,
+    /// The renderer's queue, when the renderer has a thread of its own.
+    sink: Mutex<Option<RenderSink>>,
     stats: Mutex<GpuStats>,
     /// The first error since it was last reported.
     error: Mutex<Option<GpuError>>,
@@ -155,7 +165,20 @@ fn run(mut engine: Engine, jobs: &Receiver<Job>, shared: &Shared) {
     while let Ok(job) = jobs.recv() {
         let started = std::time::Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| match job {
-            Job::Submit { mut memory, words } => engine.submit_threaded(&mut memory, &words),
+            Job::Submit { mut memory, words } => {
+                let result = engine.submit_threaded(&mut memory, &words);
+                if engine.awaited_readbacks() > 0 {
+                    // The renderer must have everything up to the readbacks to answer them.
+                    if deliver(&mut engine, shared) {
+                        if !engine.wait_readbacks(&mut memory, READBACK_WAIT) {
+                            log::warn!("GX2DrawDone: readbacks did not come back in time");
+                        }
+                    } else {
+                        engine.forget_awaited_readbacks();
+                    }
+                }
+                result
+            }
             Job::CpuWrite { address, size } => {
                 engine.note_cpu_write(address, size);
                 Ok(())
@@ -188,11 +211,46 @@ fn run(mut engine: Engine, jobs: &Receiver<Job>, shared: &Shared) {
     }
 }
 
+/// Hands the render commands so far straight to the renderer's queue; `false` without one.
+fn deliver(engine: &mut Engine, shared: &Shared) -> bool {
+    let commands = engine.take_render_commands();
+    let mut pending = lock(&shared.commands);
+    pending.extend(commands);
+    let Some(sink) = lock(&shared.sink).clone() else { return false };
+    let batch = std::mem::take(&mut *pending);
+    // Sent while `pending` is held: the front end hands its batches over under the same lock.
+    let sent = batch.is_empty() || sink.send(batch).is_ok();
+    drop(pending);
+    sent
+}
+
+/// Passes a long enough run of render commands on to the renderer while the frame is still
+/// being drawn, as Cemu's GPU thread records each command as it comes: the renderer works
+/// alongside, and `GX2DrawDone` waits only for the last few. A full queue keeps them for the
+/// next try (or the front end's flip). Called with `pending` locked, so batches keep their
+/// order.
+fn stream(pending: &mut Vec<RenderCommand>, shared: &Shared) {
+    /// Fewer than this go with the next run: every batch costs the renderer a hand-over.
+    const STREAM_COMMANDS: usize = 512;
+    if pending.len() < STREAM_COMMANDS {
+        return;
+    }
+    let Some(sink) = lock(&shared.sink).clone() else { return };
+    if let Err(TrySendError::Full(batch) | TrySendError::Disconnected(batch)) =
+        sink.try_send(std::mem::take(pending))
+    {
+        *pending = batch;
+    }
+}
+
 /// Hands render commands, counters and the retired timestamp to the CPU's side.
 fn publish(engine: &mut Engine, shared: &Shared) {
     let commands = engine.take_render_commands();
     if !commands.is_empty() {
-        lock(&shared.commands).extend(commands);
+        let mut pending = lock(&shared.commands);
+        pending.extend(commands);
+        stream(&mut pending, shared);
+        drop(pending);
     }
     {
         let mut stats = lock(&shared.stats);
@@ -417,9 +475,31 @@ impl Gpu {
     /// Drains pending render commands for the host renderer.
     #[inline]
     pub fn take_render_commands(&mut self) -> Vec<RenderCommand> {
+        self.with_render_commands(|commands| commands)
+    }
+
+    /// Drains pending render commands into `hand_over`, which gives them to the renderer:
+    /// the GPU thread hands nothing to [the renderer's queue](Self::set_render_sink)
+    /// meanwhile, so batches keep their order.
+    pub fn with_render_commands<R>(
+        &mut self,
+        hand_over: impl FnOnce(Vec<RenderCommand>) -> R,
+    ) -> R {
         match &mut self.mode {
-            Mode::Inline(engine) => engine.take_render_commands(),
-            Mode::Threaded(worker) => std::mem::take(&mut *lock(&worker.shared.commands)),
+            Mode::Inline(engine) => hand_over(engine.take_render_commands()),
+            Mode::Threaded(worker) => {
+                let mut pending = lock(&worker.shared.commands);
+                hand_over(std::mem::take(&mut *pending))
+            }
+        }
+    }
+
+    /// The render thread's queue: the GPU thread hands commands to it itself when
+    /// `GX2DrawDone` waits for readbacks (Cemu's GPU thread reads back on its own). Without
+    /// one (the renderer runs on the CPU's side), the GPU does not wait for them.
+    pub fn set_render_sink(&mut self, sink: Option<RenderSink>) {
+        if let Mode::Threaded(worker) = &self.mode {
+            *lock(&worker.shared.sink) = sink;
         }
     }
 

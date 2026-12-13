@@ -447,11 +447,15 @@ pub enum RenderCommand {
     },
     /// Shows the queued scan buffers.
     Flip,
-    /// Reads `target` back once the GPU has drawn it; the answer comes later.
+    /// Reads `target` back once the GPU has drawn it; the answer comes later. Every one is
+    /// answered, with no rows when there is nothing to read.
     Readback {
         target: ReadbackTarget,
         reply: ReadbackReply,
     },
+    /// `GX2DrawDone`: answers every readback asked for so far now, as Cemu's
+    /// `LatteTextureReadback_UpdateFinishedTransfers(true)` force-finishes them.
+    SyncReadbacks,
 }
 
 /// A host renderer (wgpu, ...).

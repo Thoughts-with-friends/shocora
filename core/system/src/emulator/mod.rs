@@ -98,6 +98,8 @@ pub struct EmuStats {
     pub compiled_blocks: u64,
     /// Guest instructions the interpreter ran while their code waited for translation.
     pub interpreted: u64,
+    /// What became of translations (profiling).
+    pub jit: wiiu_cpu::jit::JitCounters,
     pub gpu: GpuStats,
 }
 
@@ -149,6 +151,11 @@ pub struct Emulator {
     /// A graphic pack's `[OutputShader]`: nearest-neighbour filtering of the picture when
     /// it is scaled up / down to the window.
     output_nearest: OutputFilter,
+    /// Host threads of the side cores, kept between frames (see [`Config::multi_core`]).
+    core_threads: Option<multi::CoreThreads>,
+    /// The render thread's queue, kept for the GPU of each boot (see
+    /// [`Self::set_render_sink`]).
+    render_sink: Option<wiiu_gpu::RenderSink>,
 }
 
 /// How the picture is filtered when shown larger or smaller than drawn (graphic packs'
@@ -195,6 +202,7 @@ fn fine_timers() {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentProcess() -> isize;
+            fn SetPriorityClass(process: isize, class: u32) -> i32;
             fn SetProcessInformation(
                 process: isize,
                 class: i32,
@@ -226,6 +234,15 @@ fn fine_timers() {
             // the system does itself when the process exits.
             unsafe {
                 timeBeginPeriod(1);
+            }
+            // As Cemu (`WindowsInitCwd`): above other programs. The cores are host threads
+            // that do not run in step, and a core the system pauses for a while lets the
+            // others run far ahead of it, which the console never does. Xenoblade X's job
+            // system then lost a wake-up and hung on its loading screen.
+            const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+            // SAFETY: the pseudo handle of the current process; a failure changes nothing.
+            unsafe {
+                SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
             }
         });
     }
@@ -263,6 +280,8 @@ impl Emulator {
             patches: patches::PatchState::default(),
             pack_frame_time: None,
             output_nearest: OutputFilter::default(),
+            core_threads: None,
+            render_sink: None,
         })
     }
 
@@ -282,6 +301,7 @@ impl Emulator {
             compile_nanos: self.jit.compile_nanos(),
             compiled_blocks: self.jit.compiled_blocks(),
             interpreted: self.jit.interpreted(),
+            jit: self.jit.counters(),
             ..self.stats
         }
     }
@@ -406,6 +426,25 @@ impl Emulator {
         self.gpu.take_render_commands()
     }
 
+    /// Drains pending render commands into `hand_over`, which gives them to the render
+    /// thread: in order with what the GPU thread hands over itself (see
+    /// [`Self::set_render_sink`]).
+    pub fn with_render_commands<R>(
+        &mut self,
+        hand_over: impl FnOnce(Vec<RenderCommand>) -> R,
+    ) -> R {
+        self.gpu.with_render_commands(hand_over)
+    }
+
+    /// The render thread's queue: when `GX2DrawDone` waits for render targets read back to
+    /// guest memory, the GPU thread hands the commands so far to it itself, as Cemu reads
+    /// them back on its GPU thread. Front ends handing commands to that queue must use
+    /// [`Self::with_render_commands`].
+    pub fn set_render_sink(&mut self, sink: Option<wiiu_gpu::RenderSink>) {
+        self.gpu.set_render_sink(sink.clone());
+        self.render_sink = sink;
+    }
+
     /// Disassembly of `count` instructions starting `before` instructions ahead of `address`.
     pub fn disassemble_around(&self, address: u32, before: u32, count: u32) -> Vec<String> {
         (0..count)
@@ -467,14 +506,25 @@ impl Emulator {
         let threads = &self.os.coreinit.threads;
         threads
             .threads
-            .keys()
+            .iter()
             .zip(threads.report())
-            .map(|(address, line)| {
+            .map(|((address, thread), line)| {
                 let attr = self
                     .memory
                     .read_u8(address + wiiu_cafe_os::coreinit::thread::offset::ATTR)
                     .unwrap_or(0);
-                format!("{line} affinity {}", attr & 7)
+                // A thread stopped in a system function: name it.
+                // At the call to retry it, or at the return after it.
+                let pc = thread.context.pc;
+                let call = |at: u32| self.memory.read_u32(at).ok().filter(|word| word >> 26 == 1);
+                let word = call(pc).or_else(|| call(pc.wrapping_sub(4))).unwrap_or(0);
+                let in_hle = wiiu_mem_addr::HLE.contains(pc) && word != 0;
+                let hle = if in_hle {
+                    format!(" in {}", self.os.registry.name_of(word & 0x03FF_FFFF))
+                } else {
+                    String::new()
+                };
+                format!("{line} affinity {}{hle}", attr & 7)
             })
             .collect()
     }

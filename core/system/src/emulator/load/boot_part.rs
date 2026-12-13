@@ -313,6 +313,7 @@ impl Emulator {
         self.os.coreinit.shared_data.fonts_dir.clone_from(&self.config.fonts_dir);
 
         self.gpu = if self.config.gpu_thread { Gpu::threaded() } else { Gpu::new() };
+        self.gpu.set_render_sink(self.render_sink.clone());
         self.gpu.reset_renderer();
         self.gpu.set_resolution_factor(self.config.resolution_factor);
 

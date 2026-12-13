@@ -113,3 +113,18 @@ fn message_queue_condition_reads_guest_memory() {
     memory.write_u32(0x1000 + offset::MESSAGE_QUEUE_USED, 1).unwrap();
     assert_eq!(s.schedule(&mut cpu, &memory, 0, Reschedule::Block), Outcome::Kept);
 }
+
+#[test]
+fn thread_suspended_while_waiting_stays_off_until_resumed() {
+    let (mut s, mut cpu, memory) = setup();
+    spawn(&mut s, 0x200, 8, 0x2);
+    let sleeper = s.threads.get_mut(&0x200).unwrap();
+    sleeper.state = ThreadState::Waiting(Wait::Sleep(10));
+    sleeper.suspend_count = 1;
+    // The sleep is over, but the thread is suspended: the current thread keeps the core.
+    assert_eq!(s.schedule(&mut cpu, &memory, 20, Reschedule::Yield), Outcome::Kept);
+
+    s.threads.get_mut(&0x200).unwrap().suspend_count = 0;
+    assert_eq!(s.schedule(&mut cpu, &memory, 20, Reschedule::Yield), Outcome::Switched);
+    assert_eq!((s.current, cpu.pc), (0x200, 0x2));
+}

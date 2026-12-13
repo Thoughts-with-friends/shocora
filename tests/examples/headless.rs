@@ -14,8 +14,11 @@
 //! * `SHOCORA_UNPACED`: do not wait for real time between frames.
 //! * `SHOCORA_PROFILE`: flips per second and where the host time goes. `SHOCORA_PROFILE=flips`
 //!   leaves out the timers around every HLE call, which cost time themselves.
+//! * `SHOCORA_SAMPLE="from,to,file"`: samples where core 1 spends its time from frame `from`
+//!   to `to` (with `SHOCORA_JIT_MAP=file` to name guest code) and writes a report.
+//!   `SHOCORA_SAMPLE_THREAD=render` samples the render thread (with `SHOCORA_RENDER_THREAD`).
 //! * `SHOCORA_XBRZ=factor`: upscale the screens (with `SHOCORA_SHOTS`).
-//! * `SHOCORA_RENDER_THREAD`: render on a thread of its own, as the GUI does (no screenshots).
+//! * `SHOCORA_RENDER_THREAD`: render on a thread of its own, as the GUI does.
 //! * `SHOCORA_SWAP_INTERVAL=n`: vertical blanks per flip, whatever the title asks for.
 //! * `SHOCORA_BACKEND=auto|vulkan|dx12|gl`: host API; `auto` chooses like the GUI (default `vulkan`).
 //! * `SHOCORA_WAV=file`: saves what the TV plays. Stays outside the repository unless you say otherwise.
@@ -27,6 +30,8 @@
 //! * `SHOCORA_CAPTURE_POISON="hex,hex"` (with `SHOCORA_CAPTURE`): these targets start magenta.
 //! * `SHOCORA_CAPTURE_SKY="x,y"` (with `SHOCORA_CAPTURE`): captures once this TV pixel turns as
 //!   bright as the sky (red above 100): for catching a glitch that comes and goes.
+//!   `SHOCORA_CAPTURE_SKY_MIN=n` changes the 100 (240 waits for white);
+//!   `SHOCORA_CAPTURE_SKY_EVERY=n` looks only every `n` flips.
 //! * `SHOCORA_STATE_TEST="save_frame,load_frame,slot[,repeat]"`: saves a state, later goes back
 //!   to it, and again every `repeat` frames.
 //! * `SHOCORA_STATES_DIR=dir`: where states go instead of `states/`.
@@ -48,6 +53,8 @@
 //! * `SHOCORA_NO_PATCHES`: leaves titles' code as it is (no busy-loop patches).
 //! * `SHOCORA_NET_HOST="ip[/prefix],port[,password]"`: lets a second player join (with
 //!   `SHOCORA_SHOTS`); see `netclient`.
+#[path = "headless/sampler.rs"]
+mod sampler;
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -177,6 +184,47 @@ fn save_png(
 }
 
 /// Writes interleaved stereo samples as a 16-bit WAV file.
+/// An RGBA8 texture read back on the render thread's device (screenshots in render-thread
+/// mode).
+fn read_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    let row = width * 4;
+    let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("headless screenshot"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+    let data = buffer.slice(..).get_mapped_range().ok()?;
+    let mut out = Vec::with_capacity((row * height) as usize);
+    for line in data.chunks_exact(padded as usize) {
+        out.extend_from_slice(&line[..row as usize]);
+    }
+    Some(out)
+}
+
 fn save_wav(path: &Path, samples: &[i16]) -> Result<(), Box<dyn std::error::Error>> {
     let data = u32::try_from(samples.len() * 2)?;
     let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
@@ -497,6 +545,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut emu = Emulator::new(config)?;
+    let sample_request = sampler::Request::from_env();
+    let mut sampler: Option<sampler::Sampler> = None;
 
     emu.set_speed(match std::env::var("SHOCORA_SPEED").as_deref() {
         Ok("0.5") => GameSpeed::Half,
@@ -530,9 +580,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
 
+    let mut rt_device = None;
     let (render_thread, upscale) = match std::env::var_os("SHOCORA_RENDER_THREAD") {
         Some(_) => {
             let renderer = create_renderer()?;
+            rt_device = Some(renderer.device_queue());
             let upscale = renderer.upscale_setting();
             if let Some(factor) = std::env::var("SHOCORA_XBRZ").ok().and_then(|f| f.parse().ok()) {
                 upscale.set(UpscaleConfig { method: UpscaleMethod::Xbrz, factor });
@@ -543,6 +595,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let render_sender = render_thread.as_ref().and_then(|thread| thread.sender());
+    // As the GUI: `GX2DrawDone` hands commands to the render thread from the GPU thread.
+    emu.set_render_sink(render_sender.clone());
+    let mut gpu_flips = emu.stats().gpu.flips;
     let presses = parse_presses(&std::env::var("SHOCORA_PRESS").unwrap_or_default());
     let sticks: Vec<(u64, f32, f32, u64)> = std::env::var("SHOCORA_STICK")
         .unwrap_or_default()
@@ -567,6 +622,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((x.parse::<u32>().ok()?, y.parse::<u32>().ok()?))
     });
     let mut sky_seen = false;
+    // SHOCORA_CAPTURE_SKY_MIN: how bright the red channel must be (default 100).
+    let sky_min: u8 =
+        std::env::var("SHOCORA_CAPTURE_SKY_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    // SHOCORA_CAPTURE_SKY_EVERY: looks at the pixel every this many flips (default 1).
+    let sky_every: u64 = std::env::var("SHOCORA_CAPTURE_SKY_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
 
     let ubo_trace = std::env::var("SHOCORA_TRACE_UBO").ok().and_then(|text| {
         let mut parts = text.split(',');
@@ -701,12 +765,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let timer = Instant::now();
             if frame == save_at {
                 let answer = emu.request_surfaces();
-                let commands = emu.take_render_commands();
-
                 if let Some(renderer) = &mut renderer {
-                    renderer.execute(&commands);
+                    renderer.execute(&emu.take_render_commands());
                 } else if let Some(sender) = &render_sender {
-                    sender.send(commands)?;
+                    emu.with_render_commands(|commands| sender.send(commands))?;
                 }
 
                 let path = emu.save_state(slot, answer.recv().unwrap_or_default())?;
@@ -715,6 +777,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if frame >= load_at && (frame - load_at).is_multiple_of(state_repeat) {
                 emu.load_state(slot)?;
                 println!("state loaded at frame {frame} in {:.2?}", timer.elapsed());
+            }
+        }
+
+        if let Some(request) = &sample_request {
+            if frame == request.from {
+                let render = std::env::var("SHOCORA_SAMPLE_THREAD").is_ok_and(|t| t == "render");
+                let thread = render_thread.as_ref().filter(|_| render).and_then(|t| t.thread());
+                sampler = sampler::Sampler::start(thread);
+            } else if frame == request.to
+                && let Some(running) = sampler.take()
+            {
+                running.finish(&request.report)?;
+                println!("samples written to {}", request.report.display());
             }
         }
 
@@ -740,19 +815,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = host.audio_sink().try_send(emu.take_audio());
         }
 
-        let commands = emu.take_render_commands();
-        let new_flips = commands.iter().filter(|c| matches!(c, RenderCommand::Flip)).count() as u64;
         let mut send_elapsed = Duration::ZERO;
-
-        let commands = match &render_sender {
+        let (commands, new_flips) = match &render_sender {
             Some(sender) => {
                 let wait = Instant::now();
-                sender.send(commands)?;
+                emu.with_render_commands(|commands| sender.send(commands))?;
                 send_elapsed = wait.elapsed();
                 render_time += send_elapsed;
-                Vec::new()
+                // Some batches go to the render thread from the GPU thread: count its flips.
+                let now = emu.stats().gpu.flips;
+                let new_flips = now.saturating_sub(gpu_flips);
+                gpu_flips = now;
+                (Vec::new(), new_flips)
             }
-            None => commands,
+            None => {
+                let commands = emu.take_render_commands();
+                let new_flips =
+                    commands.iter().filter(|c| matches!(c, RenderCommand::Flip)).count() as u64;
+                (commands, new_flips)
+            }
         };
 
         if std::env::var_os("SHOCORA_TRACE_DRAWS").is_some() {
@@ -1036,6 +1117,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // Screenshots in render-thread mode (SHOCORA_SHOTS with SHOCORA_RENDER_THREAD).
+        let shots_from = std::env::var("SHOCORA_SHOTS_FROM")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if let (Some(dir), Some(thread), Some((device, queue))) =
+            (&shot_dir, &render_thread, &rt_device)
+            && new_flips > 0
+            && flips >= shots_from
+            && flips / shot_every != (flips + new_flips) / shot_every
+        {
+            for screen in Screen::ALL {
+                let Some(image) = thread.screens().get(screen) else { continue };
+                let (width, height) = (image.width, image.height);
+                if let Some(rgba) = read_rgba(device, queue, &image.texture, width, height) {
+                    let name = format!("{:?}_{:06}.png", screen, flips + new_flips);
+                    save_png(&dir.join(name), width, height, &rgba)?;
+                }
+            }
+        }
+
         if let Some(renderer) = &mut renderer {
             let render_start = Instant::now();
             renderer.execute(&commands);
@@ -1044,10 +1146,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let (Some((x, y)), Some((flip, ..)), true) = (capture_sky, &capture, new_flips > 0)
                 && flips >= *flip
+                && flips / sky_every != (flips + new_flips) / sky_every
                 && let Some((width, _, rgba)) = renderer.read_screen(Screen::Tv)
                 && let Some(pixel) = rgba.get((y * width + x) as usize * 4..)
                 && pixel.len() >= 3
-                && pixel[0] > 100
+                && pixel[0] > sky_min
             {
                 println!("sky at ({x},{y}) after flip {flips}: {:?}", &pixel[..3]);
                 sky_seen = true;
@@ -1162,6 +1265,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )),
                     ms(stats.compile_nanos, last_stats.compile_nanos),
                     stats.compiled_blocks - last_stats.compiled_blocks,
+                );
+            }
+            if profile {
+                let (jit, last_jit) = (stats.jit, last_stats.jit);
+                println!(
+                    "    JIT: {} optimized ({} ms), {} invalidations, {} dropped",
+                    jit.optimized - last_jit.optimized,
+                    (jit.optimize_nanos - last_jit.optimize_nanos) / 1_000_000,
+                    jit.invalidations - last_jit.invalidations,
+                    jit.dropped - last_jit.dropped,
                 );
             }
             if profile {

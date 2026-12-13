@@ -126,7 +126,9 @@ impl Console {
         render: SyncSender<Vec<RenderCommand>>,
         repaint: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let emulator = Emulator::new(config).map_err(|e| e.to_string())?;
+        let mut emulator = Emulator::new(config).map_err(|e| e.to_string())?;
+        // `GX2DrawDone` hands commands to the render thread from the GPU thread.
+        emulator.set_render_sink(Some(render.clone()));
         let shared = Shared::default();
         let (tx, rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
@@ -335,8 +337,9 @@ impl EmuThread {
             ConsoleCommand::SaveState(slot) => {
                 // What the GPU drew comes from the render thread, after everything before it.
                 let answer = self.emulator.request_surfaces();
-                let commands = self.emulator.take_render_commands();
-                let surfaces = match self.render.send(commands) {
+                let render = &self.render;
+                let sent = self.emulator.with_render_commands(|commands| render.send(commands));
+                let surfaces = match sent {
                     Ok(()) => answer.recv().unwrap_or_default(),
                     Err(_) => Vec::new(),
                 };
@@ -389,11 +392,14 @@ impl EmuThread {
         if let Some(tap) = self.audio_tap.as_ref().filter(|_| !sound.is_empty()) {
             let _ = tap.try_send(sound);
         }
-        let commands = self.emulator.take_render_commands();
         // Waits while the renderer is behind: frames must not be dropped, they
         // carry uploads and draws later frames build on.
         let waited = Instant::now();
-        if !commands.is_empty() && self.render.send(commands).is_err() {
+        let render = &self.render;
+        let sent = self
+            .emulator
+            .with_render_commands(|commands| commands.is_empty() || render.send(commands).is_ok());
+        if !sent {
             log::warn!("render thread stopped");
         }
         if let Some(profile) = &mut self.profile {

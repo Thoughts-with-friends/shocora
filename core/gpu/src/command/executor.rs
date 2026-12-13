@@ -284,6 +284,7 @@ impl CommandProcessor {
             index_address,
         };
         ctx.latte.draw(ctx.memory, &mut self.regs, &request);
+        ctx.latte.update_readbacks();
     }
 
     fn type3(
@@ -302,6 +303,14 @@ impl CommandProcessor {
             | opcode::HLE_BEGIN_OCCLUSION_QUERY => {}
             opcode::WAIT_REG_MEM => wait_reg_mem(ctx.memory, body, ctx.can_wait)?,
             opcode::MEM_SEMAPHORE => mem_semaphore(ctx.memory, body, ctx.can_wait)?,
+            opcode::HLE_SYNC_READBACKS => {
+                // Only a GPU thread of its own can wait for the renderer.
+                if ctx.can_wait {
+                    ctx.latte.sync_readbacks();
+                } else {
+                    ctx.latte.flush_readbacks();
+                }
+            }
             opcode::HLE_END_OCCLUSION_QUERY => {
                 if let Some(query) = body.first() {
                     end_occlusion_query(ctx.memory, *query)?;

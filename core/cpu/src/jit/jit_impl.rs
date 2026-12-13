@@ -61,6 +61,7 @@ impl Jit {
             first_reach: Reach::Block,
             compiled_blocks: 0,
             compile_nanos: 0,
+            counters_out: JitCounters::default(),
         };
         Self {
             state: Mutex::new(state),
@@ -93,6 +94,12 @@ impl Jit {
         let board = Arc::clone(&self.lock().board);
         let queues = board.queues.lock().unwrap_or_else(PoisonError::into_inner);
         (queues.first.len(), queues.optimize.len())
+    }
+
+    /// What became of translations so far (profiling).
+    #[inline]
+    pub fn counters(&self) -> JitCounters {
+        self.lock().counters_out
     }
 
     #[inline]
@@ -154,6 +161,7 @@ impl Jit {
 
 impl JitState {
     pub(super) fn invalidate(&mut self, address: u32, size: u32) {
+        self.counters_out.invalidations += 1;
         self.generation += 1;
         self.untranslated.clear();
         self.awaiting.clear();
@@ -204,7 +212,11 @@ impl JitState {
     /// to `<file>.code`, at `code-offset`.
     pub(super) fn define(&mut self, translated: &Translated) -> Option<FuncId> {
         self.compile_nanos += translated.nanos;
+        if translated.optimized {
+            self.counters_out.optimize_nanos += translated.nanos;
+        }
         if translated.generation != self.generation {
+            self.counters_out.dropped += 1;
             return None;
         }
         let Some(code) = &translated.code else {
@@ -250,7 +262,9 @@ impl JitState {
                 }
             }
             self.installed.push(Installed { range, entries, code, quick: !optimized });
-            if !optimized {
+            if optimized {
+                self.counters_out.optimized += 1;
+            } else {
                 self.untranslated.remove(&pc);
                 self.compiled_blocks += 1;
                 if let Some(candidate) = self.awaiting.remove(&pc) {

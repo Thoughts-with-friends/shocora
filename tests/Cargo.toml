@@ -27,10 +27,19 @@ wiiu_rpl = { workspace = true }
 
 # Used by the examples only (`headless`, `netclient`).
 [dev-dependencies]
+backtrace = "0.3"
 env_logger = "0.11"
 png = "0.18"
 pollster = "0.4"
 shocora_netplay = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

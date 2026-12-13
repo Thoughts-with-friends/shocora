@@ -45,7 +45,7 @@ mod worker;
 pub use error::GpuError;
 pub use gpu::{GpuState, GpuStats};
 pub use render::{RenderBackend, RenderCommand, Screen};
-pub use worker::{Gpu, WriteNotifier};
+pub use worker::{Gpu, RenderSink, WriteNotifier};
 
 #[cfg(test)]
 mod tests {

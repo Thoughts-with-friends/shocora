@@ -236,10 +236,12 @@ impl Emit<'_, '_> {
         let code = self.b.ins().load(I64, flags(), slot, 0);
         let missing = self.b.ins().icmp_imm_s(IntCC::Equal, code, 0);
         self.leave_if(missing, done);
+        // The memory base lives in the pinned register: the argument only keeps the signature.
+        let memory = self.b.ins().get_pinned_reg(I64);
         self.b.ins().return_call_indirect(
             self.block_sig,
             code,
-            &[self.state, self.memory, self.helper_context],
+            &[self.state, memory, self.helper_context],
         );
     }
 
@@ -357,7 +359,10 @@ impl Emit<'_, '_> {
 
     pub(super) fn host_address(&mut self, ea: Value) -> Value {
         let offset = self.b.ins().uextend(I64, ea);
-        self.b.ins().iadd(self.memory, offset)
+        // Read from the pinned register at each access, as Cemu keeps the base in a register
+        // of its own: a value would be spilled and reloaded around every access.
+        let memory = self.b.ins().get_pinned_reg(I64);
+        self.b.ins().iadd(memory, offset)
     }
 
     pub(super) fn load32(&mut self, ea: Value) -> Value {

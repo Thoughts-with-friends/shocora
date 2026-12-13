@@ -21,15 +21,18 @@ impl LatteRenderer {
     /// guest's size, or in a format whose texels differ from the guest's, are left out.
     pub(super) fn readback(&mut self, target: ReadbackTarget, reply: &ReadbackReply) {
         let key = target.surface;
-        let Some(texture) = self.surfaces.get(&key).map(|s| s.texture.clone()) else { return };
-        let format = texture.format();
-        let Some(bytes) = format.block_copy_size(None) else { return };
-        if format.is_depth_stencil_format()
-            || texture.width() != key.width
-            || texture.height() != key.height
-        {
+        let texture = self.surfaces.get(&key).map(|s| s.texture.clone()).filter(|texture| {
+            !texture.format().is_depth_stencil_format()
+                && texture.format().block_copy_size(None).is_some()
+                && texture.width() == key.width
+                && texture.height() == key.height
+        });
+        let Some(texture) = texture else {
+            // The GPU counts its readbacks in flight: nothing to read is an answer too.
+            let _ = reply.0.send(ReadbackData { target, rows: Vec::new() });
             return;
-        }
+        };
+        let bytes = texture.format().block_copy_size(None).unwrap_or(4);
         self.end_pass();
         let row_bytes = key.width * bytes;
         let padded_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -62,11 +65,20 @@ impl LatteRenderer {
     }
 
     /// Hands recorded readbacks over to be submitted: they are mapped once they are. Neither
-    /// the finishing threads nor the GPU are waited for.
+    /// the finishing threads nor the GPU are waited for. Cemu submits its command buffer as
+    /// soon as a readback starts, too.
     pub(super) fn start_readbacks(&mut self) {
         if !self.readbacks_recorded.is_empty() {
             self.cut();
         }
+    }
+
+    /// `GX2DrawDone`, which the GPU thread waits for: every readback is submitted and read
+    /// now, as Cemu's `LatteTextureReadback_UpdateFinishedTransfers(true)` waits for them.
+    pub(super) fn sync_readbacks(&mut self) {
+        self.submit();
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.finish_readbacks();
     }
 
     /// Starts mapping readbacks whose copies were submitted.

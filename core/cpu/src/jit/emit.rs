@@ -147,7 +147,6 @@ struct Stub {
 struct Emit<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     state: Value,
-    memory: Value,
     helper_context: Value,
     /// Address of `interpret_one` for the bus in use.
     interpret: i64,

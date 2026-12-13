@@ -226,6 +226,17 @@ fn gx2_flush(ctx: &mut HleContext<'_>) -> Result<(), HleError> {
 
 #[hle_export(lib = "gx2", name = "GX2DrawDone")]
 pub(super) fn gx2_draw_done(ctx: &mut HleContext<'_>) -> Result<bool, HleError> {
+    // Cemu (Vulkan) always ends the pending readbacks here: the title reads them next.
+    // Not again when the call starts over after the wait: that would ask for another wait.
+    let restarted = ctx
+        .os
+        .coreinit
+        .threads
+        .current_mut()
+        .is_some_and(|t| matches!(t.woke_from, Some(Wait::Gpu(_))));
+    if !restarted {
+        ctx.os.gx2.emit(opcode::HLE_SYNC_READBACKS, &[0]);
+    }
     flush(ctx)?;
     wait_for_gpu(ctx, ctx.gpu.submitted_timestamp());
     Ok(true)

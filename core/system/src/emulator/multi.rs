@@ -105,6 +105,9 @@ struct Shared<'a> {
     /// The guest thread each core runs, for the GX2 calls made without the lock. Only the
     /// core itself changes its thread, under the lock.
     running: [AtomicU32; CORE_COUNT],
+    /// Cores whose host thread has started this frame, and how many will (see [`run_core`]).
+    arrived: AtomicU32,
+    expected: AtomicU32,
     profile: bool,
 }
 
@@ -239,6 +242,8 @@ impl Emulator {
             frame_over: AtomicBool::new(false),
             lock_waits: Default::default(),
             running,
+            arrived: AtomicU32::new(0),
+            expected: AtomicU32::new(CORE_COUNT as u32),
             profile,
         };
 
@@ -255,24 +260,33 @@ impl Emulator {
 
         let main_memory = &mut self.memory;
         let spawned_at = Instant::now();
-        let reports: Vec<CoreReport> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+        if self.core_threads.is_none() {
+            let names: Vec<String> = (0..CORE_COUNT as u32)
+                .filter(|&core| core != CALLBACK_CORE)
+                .map(|core| format!("shocora core {core}"))
+                .collect();
+            self.core_threads = core_threads::CoreThreads::new(&names);
+        }
+        let reports: Vec<CoreReport> = {
+            let mut side: Vec<Option<CoreReport>> = (0..CORE_COUNT).map(|_| None).collect();
             let mut main = None;
-
-            for (core, (cpu, memory)) in self.cores.iter_mut().zip(memories.iter_mut()).enumerate()
+            let mut frame = self.core_threads.as_ref().map(core_threads::CoreThreads::frame);
+            for ((core, (cpu, memory)), out) in
+                self.cores.iter_mut().zip(memories.iter_mut()).enumerate().zip(side.iter_mut())
             {
                 if core as u32 == CALLBACK_CORE {
                     main = Some(cpu);
                     continue;
                 }
-
-                let spawned = std::thread::Builder::new()
-                    .name(format!("shocora core {core}"))
-                    .spawn_scoped(scope, move || run_core(core as u32, cpu, memory, setup));
-
-                match spawned {
-                    Ok(handle) => handles.push(handle),
-                    Err(error) => log::error!("cannot start core {core}: {error}"),
+                // SAFETY: `frame` is joined below, before anything the job borrows (the
+                // cores, their memories, `setup`, `side`) goes away; while unwinding its
+                // drop waits instead.
+                let spawned = frame.as_mut().is_some_and(|frame| unsafe {
+                    frame.spawn(move || *out = Some(run_core(core as u32, cpu, memory, setup)))
+                });
+                if !spawned {
+                    shared.expected.fetch_sub(1, Ordering::AcqRel);
+                    log::error!("cannot run core {core}");
                 }
             }
 
@@ -280,15 +294,20 @@ impl Emulator {
             if let Some(cpu) = main {
                 reports.push(run_core(CALLBACK_CORE, cpu, main_memory, setup));
             }
-
-            for handle in handles {
-                reports.push(handle.join().unwrap_or_else(|_| CoreReport {
+            if let Some(frame) = frame {
+                frame.join();
+            }
+            for (core, report) in side.into_iter().enumerate() {
+                if core as u32 == CALLBACK_CORE {
+                    continue;
+                }
+                reports.push(report.unwrap_or_else(|| CoreReport {
                     crash: Some("a core thread panicked".to_owned()),
                     ..CoreReport::default()
                 }));
             }
             reports
-        });
+        };
 
         if profile {
             let now = Instant::now();
@@ -367,6 +386,7 @@ fn run_core(
     setup: CoreSetup<'_, '_>,
 ) -> CoreReport {
     let started = setup.profile.then(Instant::now);
+    wait_for_other_cores(setup.shared, setup.deadline);
     let mut report = run_core_until(core, cpu, memory, setup);
 
     if let Some(started) = started {
@@ -374,6 +394,29 @@ fn run_core(
     }
     report.started_at = started;
     report
+}
+
+/// Holds the core until every core's host thread has started the frame.
+///
+/// The console's cores never stop, but here they all stop at the end of a frame, and the
+/// threads of cores 0 and 2 can take a moment to start again. Without this, core 1, already
+/// running, would get that moment as a head start over the others every frame.
+fn wait_for_other_cores(shared: &Shared<'_>, deadline: Instant) {
+    shared.arrived.fetch_add(1, Ordering::AcqRel);
+    let mut spins = 0_u32;
+    while shared.arrived.load(Ordering::Acquire) < shared.expected.load(Ordering::Acquire)
+        && !shared.stop.load(Ordering::Relaxed)
+    {
+        spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(64) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 fn run_core_until(
@@ -771,6 +814,8 @@ fn spin_until_woken(woken: &AtomicBool, until: Instant) -> bool {
     }
 }
 
+mod core_threads;
+pub(crate) use core_threads::CoreThreads;
 mod housekeeping_part;
 #[allow(unused_imports)]
 pub(crate) use housekeeping_part::*;

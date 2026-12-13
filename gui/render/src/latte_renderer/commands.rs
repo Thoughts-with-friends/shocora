@@ -64,6 +64,7 @@ impl RenderBackend for LatteRenderer {
                 | RenderCommand::CopySurface { .. }
                 | RenderCommand::CopyToScanBuffer { .. }
                 | RenderCommand::Readback { .. }
+                | RenderCommand::SyncReadbacks
                 | RenderCommand::Flip => None,
             })
             .collect();
@@ -167,6 +168,7 @@ impl RenderBackend for LatteRenderer {
                     self.sync_format(target.surface);
                     self.readback(*target, reply);
                 }
+                RenderCommand::SyncReadbacks => self.sync_readbacks(),
             }
         }
         self.start_readbacks();

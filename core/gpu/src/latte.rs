@@ -55,6 +55,10 @@ pub const STREAM_REGION_SIZE: u32 = 0x400_0000;
 pub const STREAM_REGION_BASE: u32 = ARENA_SIZE - STREAM_REGION_SIZE;
 /// Alignment of draw parameter blocks (`min_storage_buffer_offset_alignment`).
 const PARAMS_ALIGN: u32 = 256;
+
+/// Draws after the last one to a linear target before it is read back (Cemu's
+/// `LatteTextureReadback_Update`).
+const READBACK_DRAWS: u64 = 5;
 /// Size of `DrawParams` in the shader prelude.
 /// Bytes of the draw parameters the shader prelude reads (`DrawParams`).
 pub const PARAMS_SIZE: usize = 32 + 4 * 16 * 4 + 36 + 16 + 4 * PS_SAMPLERS;
@@ -326,8 +330,15 @@ struct ProgramPair {
 struct Readbacks {
     reply: std::sync::mpsc::Sender<ReadbackData>,
     results: std::sync::mpsc::Receiver<ReadbackData>,
-    /// Drawn to since the last flip.
-    pending: Vec<ReadbackTarget>,
+    /// Drawn to, with the draw that last did: read back once [`READBACK_DRAWS`] more draws
+    /// have passed (Cemu's `sTextureScheduledReadbacks`).
+    scheduled: Vec<(ReadbackTarget, u64)>,
+    /// Draws so far (Cemu's `drawCallCounter`).
+    draws: u64,
+    /// Asked of the renderer and not answered yet (Cemu's `sTextureActiveReadbackQueue`).
+    in_flight: usize,
+    /// `GX2DrawDone` waits for every readback in flight.
+    sync: bool,
 }
 
 /// GPU-side caches and what they need to stay coherent with the renderer.

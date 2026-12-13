@@ -189,13 +189,16 @@ pub(super) fn small_tiled_readback(words: &SurfaceWords) -> Option<crate::tiling
 impl Default for Readbacks {
     fn default() -> Self {
         let (reply, results) = std::sync::mpsc::channel();
-        Self { reply, results, pending: Vec::new() }
+        Self { reply, results, scheduled: Vec::new(), draws: 0, in_flight: 0, sync: false }
     }
 }
 
 impl std::fmt::Debug for Readbacks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Readbacks").field("pending", &self.pending).finish_non_exhaustive()
+        f.debug_struct("Readbacks")
+            .field("scheduled", &self.scheduled)
+            .field("in_flight", &self.in_flight)
+            .finish_non_exhaustive()
     }
 }
 
@@ -384,67 +387,136 @@ impl Latte {
         }
     }
 
-    /// A draw to `words`: read back at the flip if it is in linear memory.
+    /// A draw to `words`: read back if it is in linear memory, once a few more draws have
+    /// passed (Cemu's `LatteTextureReadback_Initate`).
     pub(super) fn note_readback(&mut self, words: &SurfaceWords, surface: SurfaceKey) {
+        let draws = self.readbacks.draws;
+        if let Some(entry) =
+            self.readbacks.scheduled.iter_mut().find(|(target, _)| target.surface == surface)
+        {
+            entry.1 = draws;
+            return;
+        }
         let tiled = small_tiled_readback(words);
         if (words.tile_mode != tile_mode::TM_LINEAR_ALIGNED && tiled.is_none())
             || words.level != 0
             || words.slice != 0
             || words.aa != 0
             || surface.layers != 1
-            || self.readbacks.pending.iter().any(|target| target.surface == surface)
         {
             return;
         }
         let Some(bytes) = readback_bytes(words.format) else { return };
-        if let Ok(only) = std::env::var("TMP_READBACK_ONLY")
-            && !only.split(',').any(|f| u32::from_str_radix(f, 16) == Ok(words.format))
-        {
-            return;
-        }
         let Some(address) = wiiu_mem_addr::physical_to_effective(words.address) else { return };
-        self.readbacks.pending.push(ReadbackTarget {
-            surface,
-            address,
-            row_pitch: words.pitch * bytes,
-            tiled,
-        });
+        let target = ReadbackTarget { surface, address, row_pitch: words.pitch * bytes, tiled };
+        self.readbacks.scheduled.push((target, draws));
     }
 
-    /// Asks the renderer for the linear targets drawn since the last flip.
+    /// After a draw: reads back the targets [`READBACK_DRAWS`] draws have passed since (Cemu's
+    /// `LatteTextureReadback_Update` in `draw_endSequence`). Waiting for a few draws spares
+    /// reading back a target that is still being drawn to.
+    pub fn update_readbacks(&mut self) {
+        self.readbacks.draws += 1;
+        let draws = self.readbacks.draws;
+        if self.readbacks.scheduled.iter().any(|(_, last)| draws - last >= READBACK_DRAWS) {
+            self.start_readbacks(|last| draws - last >= READBACK_DRAWS);
+        }
+    }
+
+    /// Reads back every target drawn to, however recently.
     pub fn flush_readbacks(&mut self) {
-        for target in self.readbacks.pending.drain(..) {
-            let reply = ReadbackReply(self.readbacks.reply.clone());
+        self.start_readbacks(|_| true);
+    }
+
+    /// `GX2DrawDone` (Cemu's `IT_HLE_SYNC_ASYNC_OPERATIONS`): every target drawn to is read
+    /// back, and the GPU waits until all readbacks in flight are in guest memory
+    /// ([`Self::wait_readbacks`]). Titles read them as soon as `GX2DrawDone` returns: Breath
+    /// of the Wild works out colours on the GPU at load time, one after another through one
+    /// 1x1 target, and read late, the sea got a colour meant for something else (white).
+    pub fn sync_readbacks(&mut self) {
+        self.flush_readbacks();
+        if self.readbacks.in_flight > 0 {
+            self.readbacks.sync = true;
+            self.commands.push(RenderCommand::SyncReadbacks);
+        }
+    }
+
+    fn start_readbacks(&mut self, due: impl Fn(u64) -> bool) {
+        let readbacks = &mut self.readbacks;
+        let mut index = 0;
+        while index < readbacks.scheduled.len() {
+            if !due(readbacks.scheduled[index].1) {
+                index += 1;
+                continue;
+            }
+            let (target, _) = readbacks.scheduled.remove(index);
+            readbacks.in_flight += 1;
+            let reply = ReadbackReply(readbacks.reply.clone());
             self.commands.push(RenderCommand::Readback { target, reply });
         }
+    }
+
+    /// Readbacks `GX2DrawDone` waits for.
+    #[must_use]
+    pub const fn awaited_readbacks(&self) -> usize {
+        if self.readbacks.sync { self.readbacks.in_flight } else { 0 }
+    }
+
+    /// Stops waiting for the readbacks `GX2DrawDone` asked for: they come when they come.
+    pub const fn forget_awaited_readbacks(&mut self) {
+        self.readbacks.sync = false;
     }
 
     /// Writes what the renderer has read back so far to guest memory.
     pub fn apply_readbacks(&mut self, memory: &mut Memory) {
         while let Ok(data) = self.readbacks.results.try_recv() {
-            let target = data.target;
-            let row_bytes = data.rows.len() / target.surface.height.max(1) as usize;
-            if row_bytes == 0 {
-                continue;
+            self.apply_readback(memory, &data);
+        }
+    }
+
+    /// Waits until the readbacks `GX2DrawDone` asked for are in guest memory, for at most
+    /// `timeout`: a renderer that never answers must not stop the GPU. Returns whether all
+    /// came.
+    pub fn wait_readbacks(&mut self, memory: &mut Memory, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.readbacks.in_flight > 0 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.readbacks.results.recv_timeout(left) {
+                Ok(data) => self.apply_readback(memory, &data),
+                Err(_) => {
+                    self.readbacks.sync = false;
+                    return false;
+                }
             }
-            if let Some(layout) = target.tiled {
-                let texel = (layout.bpp / 8) as usize;
-                for (y, row) in (0..).zip(data.rows.chunks_exact(row_bytes)) {
-                    for (x, bytes) in (0..).zip(row.chunks_exact(texel)) {
-                        let address = target.address + layout.address(x, y, 0);
-                        if memory.write_bytes(address, bytes).is_ok() {
-                            self.note_cpu_write(address, bytes.len() as u32);
-                        }
+        }
+        self.readbacks.sync = false;
+        true
+    }
+
+    fn apply_readback(&mut self, memory: &mut Memory, data: &ReadbackData) {
+        let target = data.target;
+        self.readbacks.in_flight = self.readbacks.in_flight.saturating_sub(1);
+        let row_bytes = data.rows.len() / target.surface.height.max(1) as usize;
+        if row_bytes == 0 {
+            return;
+        }
+        if let Some(layout) = target.tiled {
+            let texel = (layout.bpp / 8) as usize;
+            for (y, row) in (0..).zip(data.rows.chunks_exact(row_bytes)) {
+                for (x, bytes) in (0..).zip(row.chunks_exact(texel)) {
+                    let address = target.address + layout.address(x, y, 0);
+                    if memory.write_bytes(address, bytes).is_ok() {
+                        self.note_cpu_write(address, bytes.len() as u32);
                     }
                 }
-                continue;
             }
-            for (row, bytes) in data.rows.chunks_exact(row_bytes).enumerate() {
-                let address = target.address + row as u32 * target.row_pitch;
-                if memory.write_bytes(address, bytes).is_ok() {
-                    // Guest buffers there are read again.
-                    self.note_cpu_write(address, bytes.len() as u32);
-                }
+            return;
+        }
+        for (row, bytes) in data.rows.chunks_exact(row_bytes).enumerate() {
+            let address = target.address + row as u32 * target.row_pitch;
+            if memory.write_bytes(address, bytes).is_ok() {
+                // Guest buffers there are read again.
+                self.note_cpu_write(address, bytes.len() as u32);
             }
         }
     }

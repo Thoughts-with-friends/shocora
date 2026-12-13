@@ -173,6 +173,26 @@ impl Engine {
         std::mem::take(&mut self.latte.commands)
     }
 
+    /// Readbacks `GX2DrawDone` asked for that are not in guest memory yet.
+    #[inline]
+    pub const fn awaited_readbacks(&self) -> usize {
+        self.latte.awaited_readbacks()
+    }
+
+    /// Waits for the readbacks `GX2DrawDone` asked for and writes them to guest memory.
+    /// Returns whether all came within `timeout`.
+    #[inline]
+    pub fn wait_readbacks(&mut self, memory: &mut Memory, timeout: std::time::Duration) -> bool {
+        self.latte.wait_readbacks(memory, timeout)
+    }
+
+    /// Goes on without the readbacks `GX2DrawDone` asked for: no renderer can answer now.
+    /// They still reach guest memory when they come.
+    #[inline]
+    pub fn forget_awaited_readbacks(&mut self) {
+        self.latte.forget_awaited_readbacks();
+    }
+
     /// Render commands waiting for the host, to keep the queue bounded.
     #[inline]
     pub const fn pending_commands(&self) -> usize {
