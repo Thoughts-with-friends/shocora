@@ -12,8 +12,11 @@ pub struct RenderThread {
     stop: Arc<AtomicBool>,
 }
 
-/// Frames of commands the emulator may be ahead of the renderer.
-const RENDER_QUEUE_LENGTH: usize = 3;
+/// Batches of commands the emulator may be ahead of the renderer: about three frames. The
+/// GPU thread hands a frame over in runs of a few hundred commands (see `wiiu_gpu`'s worker),
+/// so a queue of three batches made the emulation thread wait for the renderer far more
+/// often, and while it waits no sound is made (Breath of the Wild crackled).
+const RENDER_QUEUE_LENGTH: usize = 48;
 /// How often a thread with nothing to do looks whether it should end.
 const STOP_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
 

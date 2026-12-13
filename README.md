@@ -19,6 +19,23 @@ software of the console. Its design references [Cemu](https://github.com/cemu-pr
   <img src="./docs/img/mario_tennis.png" alt="mario 0" width="500"/>
 </p>
 
+## Wii U Architecture
+
+- Ref: [01_emulator_architecture.md](docs/ref-wiiubrew\01_emulator_architecture.md)
+- Term Guide: [wiiu_term.md](docs/guide/wiiu_term.md)
+
+```text
+┌──────────────────────── Wii U ─────────────────────────┐
+│  Espresso (3 × PowerPC 750CL @ 1.24 GHz)                │
+│    └ runs the game + Cafe OS libraries (coreinit, gx2…) │
+│  Latte (R7xx GPU + display controller + Starbuck ARM)   │
+│    ├ GPU: PM4 command processor, R600-family shaders     │
+│    └ Starbuck runs IOSU (file system, accounts, USB…)    │
+│  MEM1 32 MiB eDRAM · MEM2 2 GiB DDR3                     │
+│  TV out + GamePad (DRC) stream                           │
+└─────────────────────────────────────────────────────────┘
+```
+
 ## Quick Start
 
 - Build
