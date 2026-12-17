@@ -29,13 +29,13 @@ use wiiu_gpu::Screen;
 
 use crate::{ScreenImage, ScreenImages};
 
+mod flow;
+
 const SHADER: &str = include_str!("framegen.wgsl");
 /// Flips closer together than this need no help (about 42 fps and up).
 const MIN_INTERVAL: Duration = Duration::from_millis(24);
 /// Flips further apart are a pause or a loading screen, not motion to smooth.
 const MAX_INTERVAL: Duration = Duration::from_millis(70);
-/// Blocks of the motion search, relative to the screen.
-const FLOW_DIVISOR: u32 = 8;
 
 /// Whether frames are generated, changeable from any thread while the renderer runs.
 #[derive(Debug, Clone, Default)]
@@ -65,8 +65,7 @@ impl FrameGenSetting {
 struct ScreenState {
     prev: wgpu::Texture,
     cur: wgpu::Texture,
-    flow: wgpu::Texture,
-    smooth: wgpu::Texture,
+    flow: flow::FlowState,
     output: ScreenImage,
     /// Time of the last flip; `None` right after creation.
     last_flip: Option<Instant>,
@@ -74,8 +73,7 @@ struct ScreenState {
 
 struct Pipelines {
     layout: wgpu::BindGroupLayout,
-    flow: wgpu::RenderPipeline,
-    smooth: wgpu::RenderPipeline,
+    flow: flow::FlowPipelines,
     composite: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
@@ -139,10 +137,8 @@ impl Pipelines {
                 cache: None,
             })
         };
-        let flow_format = wgpu::TextureFormat::Rg16Float;
         Self {
-            flow: pipeline("fs_flow", flow_format),
-            smooth: pipeline("fs_smooth", flow_format),
+            flow: flow::FlowPipelines::new(device),
             composite: pipeline("fs_composite", wgpu::TextureFormat::Rgba8Unorm),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
@@ -168,15 +164,13 @@ fn create_state(device: &wgpu::Device, width: u32, height: u32, generation: u64)
         })
     };
     let frame = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-    let flow = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
-    let (flow_width, flow_height) = ((width / FLOW_DIVISOR).max(1), (height / FLOW_DIVISOR).max(1));
-    let flow_format = wgpu::TextureFormat::Rg16Float;
+    let attachment = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
     let output = texture(
         "shocora generated frame",
         width,
         height,
         wgpu::TextureFormat::Rgba8Unorm,
-        flow | wgpu::TextureUsages::COPY_SRC,
+        attachment | wgpu::TextureUsages::COPY_SRC,
     );
     ScreenState {
         prev: texture(
@@ -193,8 +187,7 @@ fn create_state(device: &wgpu::Device, width: u32, height: u32, generation: u64)
             wgpu::TextureFormat::Rgba8Unorm,
             frame,
         ),
-        flow: texture("shocora motion", flow_width, flow_height, flow_format, flow),
-        smooth: texture("shocora smooth motion", flow_width, flow_height, flow_format, flow),
+        flow: flow::FlowState::new(device, width, height),
         output: ScreenImage {
             view: output.create_view(&wgpu::TextureViewDescriptor::default()),
             texture: output,
@@ -279,6 +272,8 @@ impl FrameGenerator {
                 state.cur.as_image_copy(),
                 state.cur.size(),
             );
+            let cur = state.cur.create_view(&wgpu::TextureViewDescriptor::default());
+            flow::record_luma(device, &mut encoder, &pipelines.flow, &mut state.flow, &cur);
             let interval = state.last_flip.map(|last| now.duration_since(last));
             state.last_flip = Some(now);
             // Without two frames of steady motion the real image simply stays, as `present` set it.
@@ -298,68 +293,55 @@ impl FrameGenerator {
     }
 }
 
-/// Motion search, its smoothing, and the picture in between.
+/// Motion search (FSR 3's optical flow) and the picture in between.
 fn record_passes(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     pipelines: &Pipelines,
     state: &ScreenState,
 ) {
+    flow::record_search(device, encoder, &pipelines.flow, &state.flow);
     let view =
         |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let (prev, cur, flow, smooth) =
-        (view(&state.prev), view(&state.cur), view(&state.flow), view(&state.smooth));
-    let group = |flow_in: &wgpu::TextureView| {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shocora frame generation"),
-            layout: &pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&prev),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&cur),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(flow_in),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&pipelines.sampler),
-                },
-            ],
-        })
-    };
-    // The flow pass does not read its input: the other motion texture stands in for it.
-    let passes: [(&wgpu::RenderPipeline, wgpu::BindGroup, &wgpu::TextureView); 3] = [
-        (&pipelines.flow, group(&smooth), &flow),
-        (&pipelines.smooth, group(&flow), &smooth),
-        (&pipelines.composite, group(&smooth), &state.output.view),
-    ];
-    for (pipeline, bind_group, target) in &passes {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("shocora frame generation"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..3, 0..1);
-    }
+    let (prev, cur, motion) = (view(&state.prev), view(&state.cur), view(&state.flow.motion));
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shocora frame generation"),
+        layout: &pipelines.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&prev),
+            },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cur) },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&motion),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(&pipelines.sampler),
+            },
+        ],
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("shocora frame generation"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &state.output.view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pipelines.composite);
+    pass.set_bind_group(0, &bind_group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -415,6 +397,21 @@ mod tests {
 
         let pipelines = Pipelines::new(&device);
         let mut encoder = device.create_command_encoder(&Default::default());
+        let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
+        flow::record_luma(
+            &device,
+            &mut encoder,
+            &pipelines.flow,
+            &mut state.flow,
+            &view(&state.prev),
+        );
+        flow::record_luma(
+            &device,
+            &mut encoder,
+            &pipelines.flow,
+            &mut state.flow,
+            &view(&state.cur),
+        );
         record_passes(&device, &mut encoder, &pipelines, &state);
         let row = (SIZE.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {

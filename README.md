@@ -21,7 +21,7 @@ software of the console. Its design references [Cemu](https://github.com/cemu-pr
 
 ## Wii U Architecture
 
-- Ref: [01_emulator_architecture.md](docs/ref-wiiubrew\01_emulator_architecture.md)
+- Ref: [01_emulator_architecture.md](docs/ref-wiiubrew/01_emulator_architecture.md)
 - Term Guide: [wiiu_term.md](docs/guide/wiiu_term.md)
 
 ```text
