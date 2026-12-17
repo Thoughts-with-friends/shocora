@@ -3997,7 +3997,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shocora"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "eframe",
  "embed-resource",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "shocora_game_library"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "log",
  "serde",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "shocora_gui_common"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "cpal",
  "gilrs",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "shocora_netplay"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "getrandom 0.3.4",
  "if-addrs",
@@ -4060,7 +4060,7 @@ dependencies = [
 
 [[package]]
 name = "shocora_render"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "egui-wgpu",
  "foldhash 0.2.0",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "shocora_tests"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "backtrace",
  "env_logger",
@@ -5270,7 +5270,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_cafe_os"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "flate2",
  "log",
@@ -5292,7 +5292,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_cpu"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -5309,7 +5309,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_emu"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "log",
  "lz4_flex",
@@ -5334,7 +5334,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_fs"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "thiserror 2.0.21",
  "wiiu_test_roms",
@@ -5342,7 +5342,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_gpu"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "foldhash 0.2.0",
  "log",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_graphic_pack"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "log",
  "serde",
@@ -5368,7 +5368,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_hle_macros"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5377,14 +5377,14 @@ dependencies = [
 
 [[package]]
 name = "wiiu_interrupt"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "wiiu_iosu"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -5394,11 +5394,11 @@ dependencies = [
 
 [[package]]
 name = "wiiu_mem_addr"
-version = "0.0.5"
+version = "0.0.6"
 
 [[package]]
 name = "wiiu_memory"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -5408,7 +5408,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_peripherals"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -5416,7 +5416,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_rpl"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -5430,14 +5430,14 @@ dependencies = [
 
 [[package]]
 name = "wiiu_sound"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "wiiu_test_roms"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
@@ -5445,7 +5445,7 @@ dependencies = [
 
 [[package]]
 name = "wiiu_title"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "roxmltree",
  "thiserror 2.0.21",
@@ -5905,7 +5905,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "resvg",
 ]
