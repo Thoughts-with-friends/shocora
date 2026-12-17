@@ -355,3 +355,100 @@ fn branches_on_fresh_compares_match_the_interpreter() {
         });
     }
 }
+
+/// Intent: `lwarx`/`stwcx.` translate to the interpreter's reservation: a store to the word
+/// it reserved succeeds once; one without a reservation, or to another word, fails.
+/// Pass: memory, registers and CR (EQ of CR0 per store) match the interpreter.
+#[test]
+fn reservations_match_the_interpreter() {
+    let program = [
+        li(3, 0x400),
+        li(4, 0x404),
+        x(31, 5, 0, 3, 20, false),  // lwarx r5, 0, r3
+        d(14, 6, 5, 1),             // addi r6, r5, 1
+        x(31, 6, 0, 3, 150, true),  // stwcx. r6, 0, r3 (succeeds)
+        x(31, 7, 0, 0, 19, false),  // mfcr r7
+        x(31, 6, 0, 3, 150, true),  // stwcx. r6, 0, r3 (no reservation: fails)
+        x(31, 8, 0, 0, 19, false),  // mfcr r8
+        x(31, 9, 0, 3, 20, false),  // lwarx r9, 0, r3
+        x(31, 9, 0, 4, 150, true),  // stwcx. r9, 0, r4 (another word: fails)
+        x(31, 10, 0, 0, 19, false), // mfcr r10
+        x(31, 11, 0, 4, 20, false), // lwarx r11, 0, r4
+        d(36, 3, 0, 0x404),         // stw r3, 0x404(0) (the word changes)
+        x(31, 11, 0, 4, 150, true), // stwcx. r11, 0, r4 (value changed: fails)
+        x(31, 12, 0, 0, 19, false), // mfcr r12
+        encode_hle_call(6),
+        INSTR_BLR,
+    ];
+    assert_same_as_interpreter(&program, |bus, _| {
+        bus.load_program(0x400, &[41, 7]);
+    });
+}
+
+/// `psq_st` with each integer type and scale, and the reciprocal estimates, translated.
+/// Pass: memory and registers match the interpreter bit for bit (clamping, saturation, NaN).
+#[test]
+fn integer_quantized_stores_and_estimates_match_the_interpreter() {
+    let psq = |op: u32, rt: u32, w: u32, gqr: u32, offset: u32| {
+        (op << 26) | (rt << 21) | (w << 15) | (gqr << 12) | offset
+    };
+    let ab = |op: u32, rd: u32, rb: u32, xo: u32| (op << 26) | (rd << 21) | (rb << 11) | (xo << 1);
+    let program = [
+        psq(56, 1, 0, 0, 0x400), // psq_l f1, 0x400(0), 0, qr0
+        psq(56, 2, 0, 0, 0x408), // psq_l f2, 0x408(0), 0, qr0
+        psq(60, 1, 0, 2, 0x410), // psq_st f1, 0x410(0), 0, qr2 (u8, scale 2)
+        psq(60, 2, 0, 2, 0x412), // psq_st f2, 0x412(0), 0, qr2
+        psq(60, 1, 0, 3, 0x414), // psq_st f1, 0x414(0), 0, qr3 (u16, scale -3)
+        psq(60, 2, 0, 4, 0x418), // psq_st f2, 0x418(0), 0, qr4 (s8)
+        psq(60, 1, 0, 5, 0x41C), // psq_st f1, 0x41c(0), 0, qr5 (s16, scale 5)
+        psq(60, 2, 1, 5, 0x420), // psq_st f2, 0x420(0), 1, qr5 (one slot)
+        ab(59, 3, 1, 24),        // fres f3, f1
+        ab(63, 4, 1, 26),        // frsqrte f4, f1
+        ab(63, 5, 2, 26),        // frsqrte f5, f2 (negative: NaN)
+        ab(4, 6, 1, 24),         // ps_res f6, f1
+        ab(4, 7, 2, 26),         // ps_rsqrte f7, f2
+        encode_hle_call(2),
+        INSTR_BLR,
+    ];
+    assert_same_as_interpreter(&program, |bus, state| {
+        state.gqr[2] = 0x0204;
+        state.gqr[3] = 0x3D05;
+        state.gqr[4] = 0x0006;
+        state.gqr[5] = 0x0507;
+        bus.load_program(
+            0x400,
+            &[
+                300.7_f32.to_bits(),
+                (-5.5_f32).to_bits(),
+                (-70_000.5_f32).to_bits(),
+                0.3_f32.to_bits(),
+            ],
+        );
+    });
+}
+
+/// A loop calling a small leaf function, translated into the caller.
+/// Pass: registers (the leaf reads `LR`) and `CTR` match the interpreter.
+#[test]
+fn inlined_leaf_calls_match_the_interpreter() {
+    let mtctr_r4 = (31 << 26) | (4 << 21) | (9 << 16) | (467 << 1);
+    let program = [
+        li(3, 0),
+        li(4, 5),
+        mtctr_r4,
+        0x4800_0001 | (0x200 - 0x10C), // bl 0x200
+        0x4200_FFFC,                   // bdnz 0x10c
+        encode_hle_call(2),
+        INSTR_BLR,
+    ];
+    assert_same_as_interpreter(&program, |bus, _| {
+        bus.load_program(
+            0x200,
+            &[
+                d(14, 3, 3, 7),                                  // addi r3, r3, 7
+                (31 << 26) | (5 << 21) | (8 << 16) | (339 << 1), // mflr r5
+                INSTR_BLR,
+            ],
+        );
+    });
+}

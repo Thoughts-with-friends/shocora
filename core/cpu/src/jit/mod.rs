@@ -136,6 +136,16 @@ type EnterFn = unsafe extern "C" fn(*mut CpuState, *mut u8, *mut HelperContext, 
 /// Translations of one guest page; null where there is none. Native code reads this.
 type Page = [*const u8; PAGE_ENTRIES];
 
+/// `fres` as Espresso estimates it, called from native code.
+extern "C" fn fres_estimate(value: f64) -> f64 {
+    crate::interpreter::float::fres_espresso(value)
+}
+
+/// `frsqrte` as Espresso estimates it, called from native code.
+extern "C" fn frsqrte_estimate(value: f64) -> f64 {
+    crate::interpreter::float::frsqrte_espresso(value)
+}
+
 /// One instruction of the reference interpreter, called from native code.
 /// Returns non-zero when the block must stop.
 unsafe extern "C" fn interpret_one<B: Bus>(
@@ -146,6 +156,11 @@ unsafe extern "C" fn interpret_one<B: Bus>(
     let (state, context) = unsafe { (&mut *state, &mut *context) };
     // SAFETY: `bus` was erased from a `&mut B` in `Jit::run`.
     let bus = unsafe { &mut *context.bus.cast::<B>() };
+    if exit_stats::enabled()
+        && let Ok(raw) = bus.fetch(state.pc)
+    {
+        exit_stats::note_interpreted(crate::decode(raw).mnemonic());
+    }
     match step(state, bus) {
         Ok(StepEvent::Continue) => 0,
         // Answered without leaving the translated code, which goes on after the call.
@@ -274,6 +289,55 @@ struct JitState {
     compiled_blocks: u64,
     compile_nanos: u64,
     counters_out: JitCounters,
+}
+
+/// How often translated code left its region (profiling, `SHOCORA_JIT_EXIT_STATS`).
+///
+/// Exits go to a known address (a call or a branch out of reach), to a computed one (`blr`,
+/// `bctr`), or through the interpreter. Approximate: the cores add without synchronizing.
+pub mod exit_stats {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    pub static KNOWN: AtomicU64 = AtomicU64::new(0);
+    pub static COMPUTED: AtomicU64 = AtomicU64::new(0);
+    pub static INTERPRETED: AtomicU64 = AtomicU64::new(0);
+    /// Calls of small leaf functions, translated into the caller (or that would be).
+    pub static LEAF_CALLS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether calls of small leaf functions are translated into the caller
+    /// (`SHOCORA_JIT_INLINE=0` turns it off, for comparisons).
+    pub fn inline_leaves() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SHOCORA_JIT_INLINE").is_none_or(|v| v != "0"))
+    }
+
+    /// Whether translations made from now on count their exits.
+    pub fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SHOCORA_JIT_EXIT_STATS").is_some())
+    }
+
+    /// Interpreted exits by instruction.
+    pub static BY_OPCODE: std::sync::Mutex<Vec<(&'static str, u64)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Counts an interpreted `mnemonic` (slow; only when exits are counted).
+    pub fn note_interpreted(mnemonic: &'static str) {
+        let mut counts = BY_OPCODE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match counts.iter_mut().find(|(name, _)| *name == mnemonic) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((mnemonic, 1)),
+        }
+    }
+
+    /// `[known, computed, interpreted, leaf calls]` so far.
+    pub fn read() -> [u64; 4] {
+        [&KNOWN, &COMPUTED, &INTERPRETED, &LEAF_CALLS]
+            .map(|counter| counter.load(Ordering::Relaxed))
+    }
 }
 
 /// What became of translations (profiling).

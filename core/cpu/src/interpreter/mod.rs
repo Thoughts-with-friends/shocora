@@ -22,7 +22,7 @@
 //! Used where the JIT cannot help. Terms such as HLE, JIT or shader are explained in
 //! `docs/guide/wiiu_term.md`.
 mod branch;
-mod float;
+pub(crate) mod float;
 pub(crate) mod integer;
 mod load_store;
 mod paired_single;

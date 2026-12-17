@@ -61,6 +61,46 @@ impl Fpr {
     }
 }
 
+/// What `lwarx` reserved: plain words, so translated code reads and writes it in place.
+/// Saved states keep it as before, as `Option<(address, value)>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Option<(u32, u32)>", into = "Option<(u32, u32)>")]
+pub struct Reservation {
+    /// Non-zero while there is a reservation.
+    pub valid: u32,
+    pub address: u32,
+    /// The word `lwarx` read, in host order.
+    pub value: u32,
+}
+
+impl Reservation {
+    #[inline]
+    pub const fn set(&mut self, address: u32, value: u32) {
+        *self = Self { valid: 1, address, value };
+    }
+
+    /// The reservation, which is gone afterwards.
+    #[inline]
+    pub const fn take(&mut self) -> Option<(u32, u32)> {
+        let taken = if self.valid != 0 { Some((self.address, self.value)) } else { None };
+        self.valid = 0;
+        taken
+    }
+}
+
+impl From<Option<(u32, u32)>> for Reservation {
+    fn from(value: Option<(u32, u32)>) -> Self {
+        value.map_or_else(Self::default, |(address, value)| Self { valid: 1, address, value })
+    }
+}
+
+impl From<Reservation> for Option<(u32, u32)> {
+    fn from(mut value: Reservation) -> Self {
+        value.take()
+    }
+}
+
 /// Register file of one core.
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 pub struct CpuState {
@@ -83,7 +123,7 @@ pub struct CpuState {
     pub gqr: [u32; 8],
     pub sr: [u32; 16],
     /// Address reserved by `lwarx` and the word read there, cleared by `stwcx.`.
-    pub reservation: Option<(u32, u32)>,
+    pub reservation: Reservation,
     /// Every other SPR, indexed by SPR number.
     pub spr: Vec<u32>,
     /// The running thread's `OSSetThreadSpecific` slots. They travel with the registers, so
@@ -167,7 +207,7 @@ impl CpuState {
             msr: 0,
             gqr: [0; 8],
             sr: [0; 16],
-            reservation: None,
+            reservation: Reservation::default(),
             spr,
             thread_specific: [0; 16],
             tls_block: 0,

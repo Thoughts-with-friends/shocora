@@ -205,6 +205,17 @@ impl Sampler {
     pub fn finish(mut self, report: &std::path::Path) -> std::io::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         let counts = self.worker.take().and_then(|w| w.join().ok()).unwrap_or_default();
+        // Where in translated code each sample was, for instruction-level breakdowns.
+        let mut rips: HashMap<u64, u64> = HashMap::new();
+        for (stack, count) in &counts {
+            if let Some(&rip) = stack.first() {
+                *rips.entry(rip).or_insert(0) += count;
+            }
+        }
+        let rows: String = rips.iter().map(|(rip, count)| format!("{rip:x} {count}\n")).collect();
+        let mut rips_path = report.as_os_str().to_owned();
+        rips_path.push(".rips");
+        std::fs::write(rips_path, rows)?;
         std::fs::write(report, summarize(&counts))
     }
 }

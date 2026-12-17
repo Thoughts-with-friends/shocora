@@ -17,6 +17,8 @@
 //! * `SHOCORA_SAMPLE="from,to,file"`: samples where core 1 spends its time from frame `from`
 //!   to `to` (with `SHOCORA_JIT_MAP=file` to name guest code) and writes a report.
 //!   `SHOCORA_SAMPLE_THREAD=render` samples the render thread (with `SHOCORA_RENDER_THREAD`).
+//! * `SHOCORA_JIT_EXIT_STATS`: with `SHOCORA_PROFILE`, counts how often translated code leaves its region.
+//! * `SHOCORA_JIT_INLINE=0`: calls of small leaf functions leave the region, as before they were translated into their callers (for comparisons).
 //! * `SHOCORA_XBRZ=factor`: upscale the screens (with `SHOCORA_SHOTS`).
 //! * `SHOCORA_RENDER_THREAD`: render on a thread of its own, as the GUI does.
 //! * `SHOCORA_SWAP_INTERVAL=n`: vertical blanks per flip, whatever the title asks for.
@@ -24,9 +26,11 @@
 //! * `SHOCORA_WAV=file`: saves what the TV plays. Stays outside the repository unless you say otherwise.
 //!   `file.times` gets one line per frame: milliseconds since the start and the stereo frames
 //!   that came in, to replay how the host's audio queue would have filled.
+//! * `SHOCORA_PLAY`: plays the sound through the GUI's audio output (instead of `SHOCORA_WAV`).
 //! * `SHOCORA_CAPTURE="flip,dir,min_pixels"` (with `SHOCORA_SHOTS`): one frame draw by draw, then exit.
 //! * `SHOCORA_CAPTURE_PROBE="x,y;x,y"` (with `SHOCORA_CAPTURE`): logs the draws writing these pixels.
 //! * `SHOCORA_CAPTURE_MIN_DRAWS=n` (with `SHOCORA_CAPTURE`): only a batch this large is captured.
+//! * `SHOCORA_CAPTURE_MAX_DRAWS=n` (with `SHOCORA_CAPTURE`): nor a larger one (the 2D layer).
 //! * `SHOCORA_CAPTURE_POISON="hex,hex"` (with `SHOCORA_CAPTURE`): these targets start magenta.
 //! * `SHOCORA_CAPTURE_SKY="x,y"` (with `SHOCORA_CAPTURE`): captures once this TV pixel turns as
 //!   bright as the sky (red above 100): for catching a glitch that comes and goes.
@@ -690,6 +694,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut flips = 0_u64;
     let mut last_report = Instant::now();
     let mut last_stats = emu.stats();
+    let mut last_exits = [0_u64; 4];
     let mut arena = std::collections::HashMap::new();
     let profile = std::env::var_os("SHOCORA_PROFILE").is_some();
     let (mut run_time, mut render_time) = (Duration::ZERO, Duration::ZERO);
@@ -703,6 +708,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wav = std::env::var_os("SHOCORA_WAV").map(PathBuf::from);
     let mut sound = Vec::new();
     let mut sound_times = String::new();
+    // SHOCORA_PLAY: plays the sound through the GUI's audio output.
+    let player = std::env::var_os("SHOCORA_PLAY").map(|_| {
+        shocora_gui_common::audio::AudioOutput::open(
+            wiiu_cafe_os::sndcore2::OUTPUT_RATE,
+            shocora_gui_common::audio::Volume::new(1.0),
+        )
+    });
     let started = Instant::now();
 
     for frame in 0..frames {
@@ -799,7 +811,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let run_elapsed = frame_start.elapsed();
 
-        if wav.is_some() {
+        if let Some(player) = &player {
+            player.push(&emu.take_audio());
+        } else if wav.is_some() {
             let samples = emu.take_audio();
             if !samples.is_empty() {
                 use std::fmt::Write as _;
@@ -1108,10 +1122,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(100);
+            let max_draws = std::env::var("SHOCORA_CAPTURE_MAX_DRAWS")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(usize::MAX);
 
             // SHOCORA_CAPTURE_SKY="x,y": wait until this TV pixel shows sky, not what covers it.
             let armed = capture_sky.is_none() || sky_seen;
-            if flips >= *flip && draws >= min_draws && armed {
+            if flips >= *flip && (min_draws..=max_draws).contains(&draws) && armed {
                 capture_frame(renderer, &commands, dir, *min_pixels)?;
                 return Ok(());
             }
@@ -1276,6 +1294,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     jit.invalidations - last_jit.invalidations,
                     jit.dropped - last_jit.dropped,
                 );
+                if wiiu_cpu::jit::exit_stats::enabled() {
+                    let now = wiiu_cpu::jit::exit_stats::read();
+                    let delta: Vec<u64> = now.iter().zip(last_exits).map(|(n, l)| n - l).collect();
+                    last_exits = now;
+                    let mut by_opcode = wiiu_cpu::jit::exit_stats::BY_OPCODE
+                        .lock()
+                        .map(|c| c.clone())
+                        .unwrap_or_default();
+                    by_opcode.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+                    by_opcode.truncate(12);
+                    println!("    interpreted (whole run): {by_opcode:?}");
+                    println!(
+                        "    region exits [known, computed, interpreted, leaf calls]: {delta:?}, {} instructions",
+                        stats.instructions - last_stats.instructions
+                    );
+                }
             }
             if profile {
                 let waits: [[u64; 5]; 3] = std::array::from_fn(|core| {

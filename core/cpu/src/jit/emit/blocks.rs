@@ -131,6 +131,31 @@ pub(super) const fn ends_block(op: Opcode, i: Instr) -> bool {
     }
 }
 
+/// Most instructions a leaf function may have to be translated into its callers.
+const MAX_LEAF_INSTRUCTIONS: usize = 24;
+
+/// The body of the function at `target` when it is a small leaf: straight-line code that
+/// ends in a plain `blr` and leaves `LR` alone, so it returns to its caller for sure.
+/// HLE stubs (`hle_call; blr`) are leaves too.
+fn leaf_body<B: Bus>(target: u32, bus: &mut B) -> Option<Vec<(u32, Opcode, Instr)>> {
+    let mut body = Vec::new();
+    for n in 0..=MAX_LEAF_INSTRUCTIONS as u32 {
+        let at = target.wrapping_add(4 * n);
+        let raw = bus.fetch(at).ok()?;
+        if raw == crate::INSTR_BLR {
+            return Some(body);
+        }
+        let (op, i) = (decode(raw), Instr(raw));
+        let branch = matches!(op, Opcode::B | Opcode::Bc | Opcode::Bclr | Opcode::Bcctr);
+        let writes_lr = op == Opcode::Mtspr && i.spr() == spr::LR;
+        if branch || writes_lr || ends_block_after_fallback(op) {
+            return None;
+        }
+        body.push((at, op, i));
+    }
+    None
+}
+
 /// Reads the instructions of the region entered at `pc`.
 #[allow(clippy::fn_to_numeric_cast_any, reason = "native code calls it by its address")]
 pub(crate) fn decode_block<B: Bus>(
@@ -151,6 +176,7 @@ pub(crate) fn decode_block<B: Bus>(
     let mut found: BTreeMap<u32, (Opcode, Instr)> = BTreeMap::new();
     let mut leaders = BTreeSet::new();
     let mut entries = vec![pc];
+    let mut inlined = HashMap::new();
     let mut work = VecDeque::from([pc]);
     while let Some(start) = work.pop_front() {
         let mut at = start;
@@ -188,6 +214,11 @@ pub(crate) fn decode_block<B: Bus>(
                 _ => None,
             };
             if branch && i.lk() {
+                if let (Opcode::B, Some(target)) = (op, target)
+                    && let Some(body) = leaf_body(target, bus)
+                {
+                    inlined.insert(at, body);
+                }
                 // The call leaves the region; where it returns to is another way in.
                 if reach == Reach::Region && near(next) {
                     work.push_back(next);
@@ -210,15 +241,26 @@ pub(crate) fn decode_block<B: Bus>(
     }
     let mut seen = HashSet::new();
     entries.retain(|entry| found.contains_key(entry) && seen.insert(*entry));
-    let range = (
-        found.keys().next().copied().unwrap_or(pc),
-        found.keys().next_back().map_or(pc, |last| last.wrapping_add(4)),
+    // The inlined bodies are part of the translation: writing them must discard it too.
+    // Their `blr` (one instruction past the body) is read as well.
+    let inlined_ends = inlined.iter().map(|(&at, body)| {
+        let target = found[&at].1.li() as u32;
+        let target = if found[&at].1.aa() { target } else { at.wrapping_add(target) };
+        (target, target.wrapping_add(4 * (body.len() as u32 + 1)))
+    });
+    let range = inlined_ends.fold(
+        (
+            found.keys().next().copied().unwrap_or(pc),
+            found.keys().next_back().map_or(pc, |last| last.wrapping_add(4)),
+        ),
+        |(low, high), (start, end)| (low.min(start), high.max(end)),
     );
     let helper =
         interpret_one::<B> as unsafe extern "C" fn(*mut CpuState, *mut HelperContext) -> u32;
     Ok(Job {
         pc,
         instructions: found.into_iter().map(|(at, (op, i))| (at, op, i)).collect(),
+        inlined,
         leaders: leaders.into_iter().collect(),
         entries,
         range,
@@ -277,6 +319,10 @@ impl Worker {
             signature.params.extend([AbiParam::new(pointer); 2]);
             signature.returns.push(AbiParam::new(I32));
             let interpret_sig = b.import_signature(signature);
+            let mut signature = Signature::new(call_conv);
+            signature.params.push(AbiParam::new(F64));
+            signature.returns.push(AbiParam::new(F64));
+            let estimate_sig = b.import_signature(signature);
             let block_sig = b.import_signature(block_signature(pointer));
             let registers = std::array::from_fn(|register| {
                 let ty = match register_slot(register).1 {
@@ -297,6 +343,7 @@ impl Worker {
                 helper_context,
                 interpret: job.helper as i64,
                 interpret_sig,
+                estimate_sig,
                 block_sig,
                 pages: self.pages,
                 counter: job.counter,
@@ -329,6 +376,36 @@ impl Worker {
                     open = true;
                 } else if !open {
                     continue;
+                }
+                if let Some(body) = job.inlined.get(&address) {
+                    emit.count_exit(&exit_stats::LEAF_CALLS);
+                    if exit_stats::inline_leaves() {
+                        let next = address.wrapping_add(4);
+                        let link = emit.c32(next);
+                        emit.set_lr(link);
+                        // The body and its `blr`.
+                        emit.charge(body.len() as i64 + 1);
+                        for &(at, op, i) in body {
+                            match emit.instruction(op, i, at) {
+                                Flow::Next => {}
+                                // Only branches end a block, and a leaf has none.
+                                Flow::Ended => unreachable!("a branch in a leaf body"),
+                                Flow::Fallback => {
+                                    let resume = emit.b.create_block();
+                                    let then = Then::Resume(resume);
+                                    let stub = emit.stub(StubKind::Fallback { pc: at, then });
+                                    emit.b.ins().jump(stub, &[]);
+                                    emit.b.switch_to_block(resume);
+                                    emit.dirty.local = 0;
+                                    emit.dirty.flushed = true;
+                                }
+                            }
+                        }
+                        let back = emit.destination(Target::Known(next), address, false);
+                        emit.b.ins().jump(back, &[]);
+                        open = false;
+                        continue;
+                    }
                 }
                 match emit.instruction(op, i, address) {
                     Flow::Next => {}

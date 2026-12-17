@@ -213,7 +213,7 @@ pub(super) fn execute<B: Bus>(op: Opcode, i: Instr, s: &mut CpuState, bus: &mut 
             let ea = ea_x(s, i);
             let value = bus.read_u32(ea)?;
             s.gpr[rd] = value;
-            s.reservation = Some((ea, value));
+            s.reservation.set(ea, value);
         }
         O::Stwcx => {
             let ea = ea_x(s, i);

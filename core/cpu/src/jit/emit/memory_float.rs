@@ -25,7 +25,7 @@ use super::*;
 impl Emit<'_, '_> {
     /// [`Self::instruction`] for one group of opcodes. Loads and stores. `None` when `op` is not one
     /// of them.
-    pub(super) fn memory_op(&mut self, op: Opcode, i: Instr, _pc: u32) -> Option<Flow> {
+    pub(super) fn memory_op(&mut self, op: Opcode, i: Instr, pc: u32) -> Option<Flow> {
         use Opcode as O;
         let rd = i.rd();
         match op {
@@ -95,6 +95,16 @@ impl Emit<'_, '_> {
                 let address = self.host_address(ea);
                 self.b.ins().store(flags(), half, address, 0);
             }
+            O::Lwarx => {
+                let ea = self.ea_x(i, false);
+                let value = self.load32(ea);
+                self.set_gpr(rd, value);
+                let one = self.c32(1);
+                self.store_state(RESERVATION_VALID, one);
+                self.store_state(RESERVATION_ADDRESS, ea);
+                self.store_state(RESERVATION_VALUE, value);
+            }
+            O::Stwcx => self.store_conditional(i, pc),
             O::Lmw => {
                 let base = self.ea_d(i, false);
                 for (n, reg) in (rd..32).enumerate() {
@@ -156,6 +166,117 @@ impl Emit<'_, '_> {
         }
         Some(Flow::Next)
     }
+    /// `stwcx.` as the interpreter runs it: the store happens, in one atomic step, only while
+    /// the word still holds what `lwarx` read at the reserved address. CR0 tells which.
+    fn store_conditional(&mut self, i: Instr, pc: u32) {
+        let ea = self.ea_x(i, false);
+        let new = self.gpr(i.rd());
+        let valid = self.load_state(RESERVATION_VALID);
+        let address = self.load_state(RESERVATION_ADDRESS);
+        let reserved = self.load_state(RESERVATION_VALUE);
+        let valid = self.b.ins().icmp_imm_s(IntCC::NotEqual, valid, 0);
+        let same = self.b.ins().icmp(IntCC::Equal, address, ea);
+        let reserved_here = self.b.ins().band(valid, same);
+        // A misaligned word: the interpreter reports it as it always did.
+        let low = self.b.ins().band_imm_s(ea, 3);
+        let misaligned = self.b.ins().icmp_imm_s(IntCC::NotEqual, low, 0);
+        let fault = self.b.ins().band(reserved_here, misaligned);
+        let aligned = self.b.create_block();
+        let fallback = self.stub(StubKind::Fallback { pc, then: Then::Exit(pc.wrapping_add(4)) });
+        self.b.ins().brif(fault, fallback, &[], aligned, &[]);
+        self.b.seal_block(aligned);
+        self.b.switch_to_block(aligned);
+
+        let zero = self.c32(0);
+        self.store_state(RESERVATION_VALID, zero);
+        let exchange = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I32);
+        self.b.ins().brif(reserved_here, exchange, &[], done, &[zero.into()]);
+        self.b.seal_block(exchange);
+        self.b.switch_to_block(exchange);
+        let host = self.host_address(ea);
+        let expected = self.b.ins().bswap(reserved);
+        let replacement = self.b.ins().bswap(new);
+        let old = self.b.ins().atomic_cas(flags(), host, expected, replacement);
+        let stored = self.b.ins().icmp(IntCC::Equal, old, expected);
+        let stored = self.b.ins().uextend(I32, stored);
+        self.b.ins().jump(done, &[stored.into()]);
+        self.b.seal_block(done);
+        self.b.switch_to_block(done);
+        let stored = self.b.block_params(done)[0];
+        let eq = self.b.ins().ishl_imm_s(stored, 1);
+        let so = self.so();
+        let field = self.b.ins().bor(eq, so);
+        self.set_cr_field(0, field);
+    }
+
+    /// The integer forms of `psq_st`: each slot scaled by `2^scale`, converted with
+    /// saturation, clamped to the type's range and stored as 8 or 16 bits, as the
+    /// interpreter's `Quant::write` does.
+    fn quantized_store(&mut self, quant: Value, ea: Value, rd: usize, single: bool) {
+        // The signed 6-bit scale in bits 8..14, as the exponent of a power of two.
+        let high = self.b.ins().ishl_imm_s(quant, 18);
+        let scale = self.b.ins().sshr_imm_s(high, 26);
+        let biased = self.b.ins().iadd_imm_s(scale, 1023);
+        let wide = self.b.ins().uextend(I64, biased);
+        let bits = self.b.ins().ishl_imm_s(wide, 52);
+        let multiplier = self.b.ins().bitcast(F64, MemFlagsData::new(), bits);
+        // Types 4..=7: u8, u16, s8, s16.
+        let half = self.b.ins().band_imm_s(quant, 1);
+        let signed = self.b.ins().band_imm_s(quant, 2);
+        let pick = |emit: &mut Self, condition, yes: i64, no: i64| {
+            let (yes, no) = (emit.c32(yes as u32), emit.c32(no as u32));
+            emit.b.ins().select(condition, yes, no)
+        };
+        let signed_low = pick(self, half, -32768, -128);
+        let zero = self.c32(0);
+        let low = self.b.ins().select(signed, signed_low, zero);
+        let signed_high = pick(self, half, 32767, 127);
+        let unsigned_high = pick(self, half, 65535, 255);
+        let high = self.b.ins().select(signed, signed_high, unsigned_high);
+        let slots: &[usize] = if single { &[0] } else { &[0, 1] };
+        let values: Vec<Value> = slots
+            .iter()
+            .map(|&slot| {
+                let value = self.fpr(rd, slot);
+                let scaled = self.b.ins().fmul(value, multiplier);
+                let whole = self.b.ins().fcvt_to_sint_sat(I32, scaled);
+                let raised = self.b.ins().smax(whole, low);
+                self.b.ins().smin(raised, high)
+            })
+            .collect();
+        let (bytes, halves, done) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(half, halves, &[], bytes, &[]);
+        self.b.seal_block(bytes);
+        self.b.seal_block(halves);
+        for (block, size) in [(bytes, 1_i64), (halves, 2)] {
+            self.b.switch_to_block(block);
+            for (n, &value) in values.iter().enumerate() {
+                let at = self.b.ins().iadd_imm_s(ea, size * n as i64);
+                let address = self.host_address(at);
+                let raw = if size == 1 {
+                    self.b.ins().ireduce(I8, value)
+                } else {
+                    let half = self.b.ins().ireduce(I16, value);
+                    self.b.ins().bswap(half)
+                };
+                self.b.ins().store(flags(), raw, address, 0);
+            }
+            self.b.ins().jump(done, &[]);
+        }
+        self.b.seal_block(done);
+        self.b.switch_to_block(done);
+    }
+
+    /// One of Espresso's reciprocal estimates (`fres_estimate` or `frsqrte_estimate`).
+    fn estimate(&mut self, helper: extern "C" fn(f64) -> f64, value: Value) -> Value {
+        let helper = self.b.ins().iconst(I64, (helper as *const ()).addr() as i64);
+        let call = self.b.ins().call_indirect(self.estimate_sig, helper, &[value]);
+        self.b.inst_results(call)[0]
+    }
+
     /// [`Self::instruction`] for one group of opcodes. Floating point and paired singles. `None` when `op` is not one
     /// of them.
     pub(super) fn float_op(&mut self, op: Opcode, i: Instr, pc: u32) -> Option<Flow> {
@@ -183,6 +304,24 @@ impl Emit<'_, '_> {
                 if let Some(value) = self.arith(op, i, 0) {
                     self.set_fpr(rd, 0, value);
                 }
+            }
+            O::Fres if !i.rc() => {
+                let b = self.fpr(rb, 0);
+                let value = self.estimate(fres_estimate, b);
+                self.set_single(i, value);
+            }
+            O::Frsqrte if !i.rc() => {
+                let b = self.fpr(rb, 0);
+                let value = self.estimate(frsqrte_estimate, b);
+                self.set_fpr(rd, 0, value);
+            }
+            O::PsRes | O::PsRsqrte if !i.rc() => {
+                let helper = if op == O::PsRes { fres_estimate } else { frsqrte_estimate };
+                let ps0 = self.fpr(rb, 0);
+                let ps0 = self.estimate(helper, ps0);
+                let ps1 = self.fpr(rb, 1);
+                let ps1 = self.estimate(helper, ps1);
+                self.set_paired(i, ps0, ps1);
             }
             O::Frsp if !i.rc() => {
                 let b = self.fpr(rb, 0);
@@ -257,9 +396,16 @@ impl Emit<'_, '_> {
                 let indexed = matches!(op, O::PsqStx | O::PsqStux);
                 let (gqr, single) =
                     if indexed { (i.psqx_i(), i.psqx_w()) } else { (i.psq_i(), i.psq_w()) };
-                // Bit 2 of the store type: the integer forms.
-                self.leave_unless_float(pc, gqr, 0x4);
                 let (ea, update) = self.psq_ea(i, op);
+                let quant = self.load_state((offset_of!(CpuState, gqr) + 4 * gqr) as i32);
+                // Bit 2 of the store type: the integer forms.
+                let integer = self.b.ins().band_imm_s(quant, 0x4);
+                let (float, quantized, done) =
+                    (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(integer, quantized, &[], float, &[]);
+                self.b.seal_block(float);
+                self.b.seal_block(quantized);
+                self.b.switch_to_block(float);
                 let slots: &[(usize, i64)] = if single { &[(0, 0)] } else { &[(0, 0), (1, 4)] };
                 for &(slot, offset) in slots {
                     let value = self.fpr(rd, slot);
@@ -268,6 +414,12 @@ impl Emit<'_, '_> {
                     let at = self.b.ins().iadd_imm_s(ea, offset);
                     self.store32(at, raw);
                 }
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(quantized);
+                self.quantized_store(quant, ea, rd, single);
+                self.b.ins().jump(done, &[]);
+                self.b.seal_block(done);
+                self.b.switch_to_block(done);
                 if update {
                     self.set_gpr(ra, ea);
                 }
@@ -455,3 +607,11 @@ impl Emit<'_, '_> {
         self.record(i, value);
     }
 }
+
+/// Where [`crate::state::Reservation`] keeps its words in [`CpuState`].
+const RESERVATION_VALID: i32 =
+    (offset_of!(CpuState, reservation) + offset_of!(crate::state::Reservation, valid)) as i32;
+const RESERVATION_ADDRESS: i32 =
+    (offset_of!(CpuState, reservation) + offset_of!(crate::state::Reservation, address)) as i32;
+const RESERVATION_VALUE: i32 =
+    (offset_of!(CpuState, reservation) + offset_of!(crate::state::Reservation, value)) as i32;

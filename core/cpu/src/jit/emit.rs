@@ -36,6 +36,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     mem::offset_of,
+    sync::atomic::Ordering,
 };
 
 use cranelift_codegen::{
@@ -52,7 +53,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 
 use super::{
     HelperContext, MAX_BLOCK_INSTRUCTIONS, MAX_REGION_INSTRUCTIONS, PAGE_BITS, PAGE_ENTRIES,
-    REGION_REACH, block_signature, interpret_one,
+    REGION_REACH, block_signature, exit_stats, fres_estimate, frsqrte_estimate, interpret_one,
 };
 use crate::{
     Bus, CpuError, CpuState, Fpr, Instr, Opcode, decode, interpreter::integer::rotate_mask,
@@ -151,6 +152,8 @@ struct Emit<'a, 'b> {
     /// Address of `interpret_one` for the bus in use.
     interpret: i64,
     interpret_sig: SigRef,
+    /// `extern "C" fn(f64) -> f64`, for the reciprocal estimates.
+    estimate_sig: SigRef,
     block_sig: SigRef,
     /// Address of the first-level table of translations.
     pages: usize,
@@ -217,6 +220,9 @@ pub(super) struct Job {
     pub(super) pc: u32,
     /// The region's instructions, by address.
     pub(super) instructions: Vec<(u32, Opcode, Instr)>,
+    /// Bodies of small leaf functions called with `bl`, by the address of the call:
+    /// translated in place of the call, their `blr` going on after it.
+    inlined: HashMap<u32, Vec<(u32, Opcode, Instr)>>,
     /// Addresses that start a block: entries, branch targets, and what follows a branch.
     leaders: Vec<u32>,
     /// Where code may come in: `pc`, then the addresses calls of the region return to.

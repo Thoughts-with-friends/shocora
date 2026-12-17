@@ -147,6 +147,16 @@ impl Emit<'_, '_> {
         self.b.def_var(self.remaining, left);
     }
 
+    /// Adds one to `counter` when exits are counted (profiling; a plain add, not atomic).
+    pub(super) fn count_exit(&mut self, counter: &'static std::sync::atomic::AtomicU64) {
+        if exit_stats::enabled() {
+            let address = self.b.ins().iconst(I64, counter.as_ptr() as i64);
+            let count = self.b.ins().load(I64, flags(), address, 0);
+            let count = self.b.ins().iadd_imm_u(count, 1);
+            self.b.ins().store(flags(), count, address, 0);
+        }
+    }
+
     /// Counts a run of the quick translation, when it counts them.
     pub(super) fn count_run(&mut self) {
         if self.counter != 0 {
@@ -197,12 +207,34 @@ impl Emit<'_, '_> {
     /// Leaves the region with `pc` as the next address, jumping to its translation
     /// when there is one. `known` is the address, when it is a constant.
     pub(super) fn exit(&mut self, pc: Value, known: Option<u32>, mask: Mask) {
+        let counter = if known.is_some() { &exit_stats::KNOWN } else { &exit_stats::COMPUTED };
+        self.count_exit(counter);
         self.flush(mask);
         self.set_pc(pc);
         let done = self.c32(0);
         let left = self.b.use_var(self.remaining);
         let used_up = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, left, 0);
         self.leave_if(used_up, done);
+
+        // A known target whose page of translations already exists: its slot is at a fixed
+        // address (pages are never freed), so one load finds the code instead of two loads in
+        // a row, the second waiting for the first.
+        if let Some(address) = known
+            && let Some(page) = self.existing_page(address)
+        {
+            let slot = page + ((address >> 2) as usize & (PAGE_ENTRIES - 1)) * 8;
+            let slot = self.b.ins().iconst(I64, slot as i64);
+            let code = self.b.ins().load(I64, flags(), slot, 0);
+            let missing = self.b.ins().icmp_imm_s(IntCC::Equal, code, 0);
+            self.leave_if(missing, done);
+            let memory = self.b.ins().get_pinned_reg(I64);
+            self.b.ins().return_call_indirect(
+                self.block_sig,
+                code,
+                &[self.state, memory, self.helper_context],
+            );
+            return;
+        }
 
         let page_entry = match known {
             Some(address) => {
@@ -245,8 +277,20 @@ impl Emit<'_, '_> {
         );
     }
 
+    /// The address of the page of translations for `address`, if it has one yet.
+    fn existing_page(&self, address: u32) -> Option<usize> {
+        let entry = self.pages + 8 * (address >> PAGE_BITS) as usize;
+        // SAFETY: `pages` is the JIT's table of `Option<Box<Page>>`, one nullable pointer per
+        // guest page, which lives as long as the JIT; the JIT thread fills entries in while
+        // this one reads, so the read is atomic.
+        let page =
+            unsafe { (*(entry as *const std::sync::atomic::AtomicUsize)).load(Ordering::Acquire) };
+        (page != 0).then_some(page)
+    }
+
     /// One step of the interpreter at `pc`; returns from the region if it reports an event.
     pub(super) fn interpret(&mut self, pc: u32, mask: Mask, then: Then) {
+        self.count_exit(&exit_stats::INTERPRETED);
         self.flush(mask);
         let address = self.c32(pc);
         self.set_pc(address);
