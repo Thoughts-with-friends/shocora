@@ -1,10 +1,11 @@
 //! `h264.rpl`: the hardware H.264 decoder titles play their movies with.
 //!
 //! Modelled on Cemu's `H264Dec.cpp`. The decoder state lives in the work memory the title
-//! allocates (as on the console), so save states keep it. Pictures are not decoded: every
+//! allocates (as on the console), so save states keep it. Pictures are decoded on the host
+//! with Cisco's OpenH264, as Cemu does, and written to the title's NV12 buffer: every
 //! `H264DECExecute` hands one frame to the title's output callback straight away, with the
-//! size and cropping of the stream's SPS, and a black picture. Titles that wait for their
-//! movie frames (intro movies, attract loops) therefore keep going.
+//! size and cropping of the stream's SPS. Until the first picture comes out (or after a
+//! save state is loaded, until the next IDR) the frame is black.
 //!
 //! ## Where this file sits
 //!
@@ -25,7 +26,16 @@
 //! `docs/guide/wiiu_term.md`.
 mod nal;
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+};
+
+use openh264::{
+    OpenH264API,
+    decoder::{Decoder, DecoderConfig, Flush},
+    formats::YUVSource,
+};
 
 use wiiu_hle_macros::hle_export;
 
@@ -90,6 +100,142 @@ mod frame {
     pub const CROP: u32 = 0x20;
     pub const IMAGE: u32 = 0x44;
     pub const SIZE: u32 = 0x78;
+}
+
+/// A stream being decoded on the host: OpenH264's decoder, and the pictures the title asked
+/// for that have not come out yet (its output buffer and timestamp each).
+struct Stream {
+    decoder: Decoder,
+    pending: Vec<(u32, f64)>,
+    shown: bool,
+}
+
+/// Host decoders, by the address of the title's work memory. Not part of save states: a
+/// restored stream shows black frames until its decoder sees the next IDR picture.
+static STREAMS: Mutex<BTreeMap<u32, Stream>> = Mutex::new(BTreeMap::new());
+
+/// Drops the host decoder of `work`, if it has one.
+fn drop_decoder(work: u32) {
+    STREAMS.lock().unwrap_or_else(PoisonError::into_inner).remove(&work);
+}
+
+/// Forgets the pictures still owed for `work`, and the ones its decoder holds back, as a
+/// stream that ends (`H264DECEnd`) has them dropped. The decoder keeps its parameter sets,
+/// so playback can go on from the next IDR picture after `H264DECBegin`, as in Cemu.
+fn end_stream(work: u32) {
+    if let Some(stream) = STREAMS.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&work) {
+        // Pictures still held back belong to the part of the stream that ended.
+        let _ = stream.decoder.flush_remaining();
+        stream.pending.clear();
+    }
+}
+
+/// What came of one access unit.
+enum Decoded {
+    /// A picture, written to the output buffer of that picture's `H264DECExecute`, with
+    /// its timestamp.
+    Picture(u32, f64),
+    /// None yet: the decoder holds it back for reordering, or the unit was damaged after
+    /// pictures came out already.
+    Held,
+    /// Nothing to show from this stream yet.
+    Nothing,
+}
+
+/// Decodes `bytes` with the host decoder of `work`, the access unit that should go to
+/// `image` at `timestamp`. A picture that comes out is written, as NV12 (rows `pitch` bytes
+/// apart, chroma after `luma_rows` rows), into the buffer of the pending picture it is: the
+/// one with the lowest timestamp, as pictures come out in display order.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the decoded picture borrows the decoder until it is converted"
+)]
+fn decode(
+    ctx: &mut HleContext<'_>,
+    work: u32,
+    bytes: &[u8],
+    (image, timestamp): (u32, f64),
+    pitch: u32,
+    luma_rows: u32,
+) -> Decoded {
+    let (target, picture) = {
+        let mut streams = STREAMS.lock().unwrap_or_else(PoisonError::into_inner);
+        let stream = match streams.entry(work) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                // OpenH264 flushes a held-back picture after every unit unless told not
+                // to, which shows pictures out of order.
+                let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+                match Decoder::with_api_config(OpenH264API::from_source(), config) {
+                    Ok(decoder) => {
+                        entry.insert(Stream { decoder, pending: Vec::new(), shown: false })
+                    }
+                    Err(error) => {
+                        log::warn!("H.264: no decoder: {error}");
+                        return Decoded::Nothing;
+                    }
+                }
+            }
+        };
+        stream.pending.push((image, timestamp));
+        let held = if stream.shown { Decoded::Held } else { Decoded::Nothing };
+        let picture = match stream.decoder.decode(bytes) {
+            Ok(Some(picture)) => picture,
+            Ok(None) => return held,
+            Err(error) => {
+                log::debug!("H.264: {work:#x}: {error}");
+                stream.pending.pop();
+                return held;
+            }
+        };
+        let next = stream
+            .pending
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .map_or(0, |(index, _)| index);
+        let target = stream.pending.remove(next);
+        // A title waits for so many pictures at most; more means some never came out.
+        if stream.pending.len() > 16 {
+            stream.pending.remove(0);
+        }
+        stream.shown = true;
+        (target, nv12(&picture, pitch as usize, luma_rows as usize))
+    };
+    let Some(picture) = picture else { return Decoded::Held };
+    let Ok(size) = u32::try_from(picture.len()) else { return Decoded::Held };
+    if target.0 == 0
+        || !ctx.memory.is_mapped(target.0, size)
+        || ctx.memory.write_bytes(target.0, &picture).is_err()
+    {
+        return Decoded::Held;
+    }
+    Decoded::Picture(target.0, target.1)
+}
+
+/// `picture` as NV12: rows `pitch` bytes apart, chroma (U and V interleaved) after
+/// `luma_rows` rows. `None` when it is wider than the pitch.
+fn nv12(picture: &impl YUVSource, pitch: usize, luma_rows: usize) -> Option<Vec<u8>> {
+    let (width, height) = picture.dimensions();
+    let (y_stride, u_stride, v_stride) = picture.strides();
+    if width > pitch {
+        return None;
+    }
+    let luma_rows = luma_rows.max(height);
+    let mut nv12 = vec![0_u8; pitch * luma_rows + pitch * luma_rows.div_ceil(2)];
+    let (y, u, v) = (picture.y(), picture.u(), picture.v());
+    for row in 0..height {
+        nv12[row * pitch..][..width].copy_from_slice(&y[row * y_stride..][..width]);
+    }
+    let chroma = &mut nv12[pitch * luma_rows..];
+    for row in 0..height.div_ceil(2) {
+        let line = &mut chroma[row * pitch..];
+        for column in 0..width.div_ceil(2) {
+            line[2 * column] = u[row * u_stride + column];
+            line[2 * column + 1] = v[row * v_stride + column];
+        }
+    }
+    Some(nv12)
 }
 
 /// Output callbacks running right now: the thread and the `lr` of its `H264DECExecute`.
@@ -285,7 +431,8 @@ fn h264_open(_ctx: &mut HleContext<'_>, _work: u32) -> u32 {
 }
 
 #[hle_export(lib = "h264", name = "H264DECClose")]
-fn h264_close(_ctx: &mut HleContext<'_>, _work: u32) -> u32 {
+fn h264_close(_ctx: &mut HleContext<'_>, work: u32) -> u32 {
+    drop_decoder(work);
     status::SUCCESS
 }
 
@@ -300,9 +447,10 @@ fn h264_begin(ctx: &mut HleContext<'_>, work: u32) -> Result<u32, HleError> {
     Ok(status::SUCCESS)
 }
 
-/// Every frame went out with its `Execute`: nothing is left to flush.
+/// The stream ends: pictures still held back are dropped (see [`end_stream`]).
 #[hle_export(lib = "h264", name = "H264DECEnd")]
-fn h264_end(_ctx: &mut HleContext<'_>, _work: u32) -> u32 {
+fn h264_end(_ctx: &mut HleContext<'_>, work: u32) -> u32 {
+    end_stream(work);
     status::SUCCESS
 }
 
@@ -339,13 +487,18 @@ fn write_black_picture(
     Ok(())
 }
 
-/// Fills the frame record and the callback argument in the work memory.
-fn write_frame(ctx: &mut HleContext<'_>, work: u32, image: u32) -> Result<(), HleError> {
+/// Fills the frame record and the callback argument in the work memory, and the picture
+/// from `bytes` (black when the decoder has none to show yet).
+fn write_frame(
+    ctx: &mut HleContext<'_>,
+    work: u32,
+    image: u32,
+    timestamp: f64,
+) -> Result<(), HleError> {
     let out = work + ctx::FRAME;
     let width = ctx.memory.read_u32(work + ctx::WIDTH)?;
     ctx.memory.fill(out, frame::SIZE, 0)?;
     ctx.memory.write_u32(out + frame::RESULT, FRAME_RESULT)?;
-    let timestamp = ctx.memory.read_f64(work + ctx::TIMESTAMP)?;
     ctx.memory.write_f64(out + frame::TIMESTAMP, timestamp)?;
     ctx.memory.write_u32(out + frame::WIDTH, width)?;
     ctx.memory.write_u32(out + frame::HEIGHT, ctx.memory.read_u32(work + ctx::HEIGHT)?)?;
@@ -359,7 +512,6 @@ fn write_frame(ctx: &mut HleContext<'_>, work: u32, image: u32) -> Result<(), Hl
     }
     ctx.memory.write_u32(out + frame::CROP_ENABLE, u32::from(cropped))?;
     ctx.memory.write_u32(out + frame::IMAGE, image)?;
-    write_black_picture(ctx, image, width, ctx.memory.read_u32(work + ctx::HEIGHT)?)?;
 
     ctx.memory.write_u32(work + ctx::FRAME_LIST, out)?;
     let arg = work + ctx::CALLBACK_ARG;
@@ -390,8 +542,23 @@ fn h264_execute(ctx: &mut HleContext<'_>, work: u32, image: u32) -> Result<(), H
             ctx.memory.write_u32(work + ctx::CROP + side as u32 * 4, value)?;
         }
     }
-    write_frame(ctx, work, image)?;
     ctx.cpu.gpr[3] = EXECUTE_FRAME;
+    let (width, height) =
+        (ctx.memory.read_u32(work + ctx::WIDTH)?, ctx.memory.read_u32(work + ctx::HEIGHT)?);
+    let timestamp = ctx.memory.read_f64(work + ctx::TIMESTAMP)?;
+    let pitch = width.next_multiple_of(256);
+    let (image, timestamp) = match decode(ctx, work, &bytes, (image, timestamp), pitch, height) {
+        Decoded::Picture(image, timestamp) => (image, timestamp),
+        // The picture comes out with a later unit; this call outputs none, like the
+        // console's decoder while it fills its pipeline.
+        Decoded::Held => return Ok(()),
+        // Titles that wait for their movie (intros, attract loops) keep going.
+        Decoded::Nothing => {
+            write_black_picture(ctx, image, width, height)?;
+            (image, timestamp)
+        }
+    };
+    write_frame(ctx, work, image, timestamp)?;
     let callback = ctx.memory.read_u32(work + ctx::OUTPUT_FUNC)?;
     if callback == 0 {
         return Ok(());

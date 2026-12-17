@@ -25,6 +25,7 @@ wiiu_memory = { workspace = true }
 wiiu_peripherals = { workspace = true }
 wiiu_rpl = { workspace = true }
 wiiu_sound = { workspace = true }
+openh264 = "0.9.10"
 
 [dev-dependencies]
 wiiu_test_roms = { workspace = true }

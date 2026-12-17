@@ -272,6 +272,10 @@ pub fn decunit_length(data: &[u8]) -> Option<usize> {
             matches!(unit.kind(data), nal_type::NON_IDR_SLICE | nal_type::IDR_SLICE)
                 && data[unit.header] & 0x80 == 0
         })
+        // The picture must end at the next start code: one that runs to the end of the
+        // data may go on past it (titles read their movie in chunks), as in Cemu
+        // (`getNextRBSP(.., mustEndAtStartCode)`).
+        .filter(|unit| find_start_code(data, unit.header).is_some())
         .map(|unit| unit.end)
 }
 

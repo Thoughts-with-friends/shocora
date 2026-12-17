@@ -114,3 +114,49 @@ fn a_restart_waits_for_an_idr_slice() {
     assert_eq!(env.call("h264", "H264DECExecute", &[WORK, IMAGE]), 0x400);
     assert_ne!(env.cpu.pc, CALLBACK);
 }
+
+/// Decodes the start of a real movie unit by unit, as titles feed it (manual check).
+#[test]
+#[ignore = "needs a game's movie file in SHOCORA_H264_FILE"]
+fn decodes_a_movie_file() {
+    use openh264::{
+        OpenH264API,
+        decoder::{Decoder, DecoderConfig, Flush},
+    };
+    let path = std::env::var("SHOCORA_H264_FILE").expect("SHOCORA_H264_FILE");
+    let bytes = std::fs::read(path).expect("movie");
+    let mut units = Vec::new();
+    let mut unit: Vec<u8> = Vec::new();
+    for nal in openh264::nal_units(&bytes) {
+        let kind = nal.iter().position(|&b| b == 1).map_or(0, |i| nal[i + 1] & 0x1F);
+        unit.extend_from_slice(nal);
+        if kind == 1 || kind == 5 {
+            units.push(std::mem::take(&mut unit));
+        }
+        if units.len() >= 300 {
+            break;
+        }
+    }
+    let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+    let mut decoder = Decoder::with_api_config(OpenH264API::from_source(), config).unwrap();
+    let mut log = String::new();
+    for unit in &units {
+        log.push(match decoder.decode(unit) {
+            Ok(Some(_)) => 'P',
+            Ok(None) => '.',
+            Err(_) => 'E',
+        });
+    }
+    println!("{log}");
+}
+
+/// A slice cut off by the end of the data (a title's read chunk) is no whole unit yet.
+/// Pass: `None` without a start code after the slice, its length with one.
+#[test]
+fn a_slice_running_to_the_end_is_not_a_whole_unit() {
+    let slice = [0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22, 0x33];
+    assert_eq!(super::nal::decunit_length(&slice), None);
+    let mut whole = slice.to_vec();
+    whole.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9E]);
+    assert_eq!(super::nal::decunit_length(&whole), Some(slice.len()));
+}
