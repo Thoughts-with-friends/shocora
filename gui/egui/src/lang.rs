@@ -322,6 +322,11 @@ mod tests {
         used.insert(NAME_KEY.to_owned());
         let english = load(FALLBACK, &repository());
         let known = english.keys().cloned().collect::<BTreeSet<_>>();
+        // `gui/common` names keys the GUI translates later (the status bar's items).
+        let common = Path::new(env!("CARGO_MANIFEST_DIR")).join("../common/src");
+        for source in sources(&common) {
+            used.extend(known.iter().filter(|key| source.contains(&format!("\"{key}\""))).cloned());
+        }
         assert!(used.len() > 50, "only {} keys found", used.len());
         assert_eq!(used.difference(&known).collect::<Vec<_>>(), Vec::<&String>::new(), "no text");
         assert_eq!(known.difference(&used).collect::<Vec<_>>(), Vec::<&String>::new(), "unused");
