@@ -67,6 +67,57 @@ struct Fifo {
     underruns: u64,
     /// Times too much was queued and skipped (see [`Playback::skip_excess`]).
     skips: u64,
+    /// `SHOCORA_AUDIO_DUMP`: what came in and went out, to find clicks.
+    dump: Option<Dump>,
+}
+
+/// `SHOCORA_AUDIO_DUMP=dir`: raw input (`in.raw`, i16 stereo), the output before conversion
+/// (`out.raw`, f32 stereo) and one line per device callback (`calls.txt`: ms since open,
+/// frames, ms spent waiting for the queue). Written from `push`, so a killed process keeps
+/// all but the last moments.
+#[derive(Debug)]
+struct Dump {
+    dir: std::path::PathBuf,
+    opened: std::time::Instant,
+    input: Vec<i16>,
+    output: Vec<f32>,
+    calls: String,
+}
+
+impl Dump {
+    fn from_env() -> Option<Self> {
+        let dir = std::path::PathBuf::from(std::env::var_os("SHOCORA_AUDIO_DUMP")?);
+        let _ = std::fs::create_dir_all(&dir);
+        for name in ["in.raw", "out.raw", "calls.txt"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        Some(Self {
+            dir,
+            opened: std::time::Instant::now(),
+            input: Vec::new(),
+            output: Vec::new(),
+            calls: String::new(),
+        })
+    }
+
+    fn write(&mut self) {
+        use std::io::Write as _;
+        let append = |name: &str, bytes: &[u8]| {
+            let file =
+                std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(name));
+            if let Ok(mut file) = file {
+                let _ = file.write_all(bytes);
+            }
+        };
+        let input: Vec<u8> = self.input.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let output: Vec<u8> = self.output.iter().flat_map(|s| s.to_le_bytes()).collect();
+        append("in.raw", &input);
+        append("out.raw", &output);
+        append("calls.txt", self.calls.as_bytes());
+        self.input.clear();
+        self.output.clear();
+        self.calls.clear();
+    }
 }
 
 type Queue = Arc<Mutex<Fifo>>;
@@ -252,10 +303,26 @@ impl Playback {
             if was_playing && !self.playing {
                 queue.underruns += 1;
             }
+            if let Some(dump) = &mut queue.dump {
+                dump.output.extend(stereo);
+            }
             for (channel, slot) in frame.iter_mut().enumerate() {
                 *slot = convert(stereo[channel.min(1)] * gain);
             }
         }
+    }
+}
+
+/// `SHOCORA_AUDIO_DUMP`: one line per device callback.
+fn note_call(queue: &mut Fifo, asked: std::time::Instant, frames: usize) {
+    if let Some(dump) = &mut queue.dump {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            dump.calls,
+            "{:.3} {frames} {:.3}",
+            asked.duration_since(dump.opened).as_secs_f64() * 1000.0,
+            asked.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -274,7 +341,7 @@ impl std::fmt::Debug for AudioOutput {
 impl AudioOutput {
     /// Opens the default output device, playing at `volume`.
     pub fn open(input_rate: u32, volume: Volume) -> Self {
-        let queue = Queue::default();
+        let queue = Queue::new(Mutex::new(Fifo { dump: Dump::from_env(), ..Fifo::default() }));
         let stream = Self::open_stream(input_rate, &queue, volume);
 
         if let Err(error) = &stream {
@@ -304,7 +371,9 @@ impl AudioOutput {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |data: &mut [i16], _: &_| {
+                    let asked = std::time::Instant::now();
                     let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    note_call(&mut guard, asked, data.len() / channels.max(1));
                     playback.fill(&mut guard, data, channels, volume.get(), |sample| {
                         (sample.clamp(-1.0, 1.0) * 32767.0) as i16
                     });
@@ -315,7 +384,9 @@ impl AudioOutput {
             _ => device.build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &_| {
+                    let asked = std::time::Instant::now();
                     let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    note_call(&mut guard, asked, data.len() / channels.max(1));
                     playback.fill(&mut guard, data, channels, float_volume.get(), |sample| {
                         sample.clamp(-1.0, 1.0)
                     });
@@ -339,9 +410,28 @@ impl AudioOutput {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         queue.samples.extend(samples.iter().copied());
         queue.pushed += samples.len() as u64 / 2;
+        // Written after the lock is released: file writes while holding it kept the device
+        // callback waiting.
+        let mut full = None;
+        if let Some(dump) = &mut queue.dump {
+            dump.input.extend_from_slice(samples);
+            if dump.input.len() >= 2 * 48_000 {
+                full = Some(Dump {
+                    dir: dump.dir.clone(),
+                    opened: dump.opened,
+                    input: std::mem::take(&mut dump.input),
+                    output: std::mem::take(&mut dump.output),
+                    calls: std::mem::take(&mut dump.calls),
+                });
+            }
+        }
 
         let excess = queue.samples.len().saturating_sub(HARD_LIMIT_FRAMES * 2);
         queue.samples.drain(..excess);
+        drop(queue);
+        if let Some(mut dump) = full {
+            dump.write();
+        }
     }
 }
 
