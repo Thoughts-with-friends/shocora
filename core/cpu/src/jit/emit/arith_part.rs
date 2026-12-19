@@ -254,29 +254,65 @@ impl Emit<'_, '_> {
         self.set_fpr(i.rd(), 1, ps1);
     }
 
-    /// Arithmetic shared by the double, single and paired forms, on slot `slot`.
+    /// Cemu's `roundTo25BitAccuracy`: 25 mantissa bits, rounded half up (the interpreter's
+    /// `round25`).
+    pub(super) fn round25(&mut self, value: Value) -> Value {
+        let bits = self.b.ins().bitcast(I64, MemFlagsData::new(), value);
+        let kept = self.b.ins().band_imm_s(bits, 0xFFFF_FFFF_F800_0000_u64 as i64);
+        let half = self.b.ins().band_imm_s(bits, 0x0800_0000);
+        let rounded = self.b.ins().iadd(kept, half);
+        self.b.ins().bitcast(F64, MemFlagsData::new(), rounded)
+    }
+
+    /// Arithmetic shared by the double, single and paired forms, on slot `slot`, as the
+    /// interpreter's `arith` (Cemu's): no fused multiply-add, and single-precision products
+    /// take `c` through [`Self::round25`].
     pub(super) fn arith(&mut self, op: Opcode, i: Instr, slot: usize) -> Option<Value> {
         use Opcode as O;
         let a = self.fpr(i.ra(), slot);
         let b = self.fpr(i.rb(), slot);
-        let c = self.fpr(i.rc_reg(), slot);
+        let mut c = self.fpr(i.rc_reg(), slot);
+        if matches!(
+            op,
+            O::Fmuls
+                | O::Fmadds
+                | O::Fmsubs
+                | O::Fnmadds
+                | O::Fnmsubs
+                | O::PsMul
+                | O::PsMadd
+                | O::PsMsub
+                | O::PsNmadd
+                | O::PsNmsub
+        ) {
+            c = self.round25(c);
+        }
         Some(match op {
             O::Fadd | O::Fadds | O::PsAdd => self.b.ins().fadd(a, b),
             O::Fsub | O::Fsubs | O::PsSub => self.b.ins().fsub(a, b),
             O::Fmul | O::Fmuls | O::PsMul => self.b.ins().fmul(a, c),
             O::Fdiv | O::Fdivs | O::PsDiv => self.b.ins().fdiv(a, b),
-            O::Fmadd | O::Fmadds | O::PsMadd => self.b.ins().fma(a, c, b),
+            O::PsMadd => {
+                let product = self.b.ins().fmul(a, c);
+                let product = self.round_single(product);
+                self.b.ins().fadd(product, b)
+            }
+            O::Fmadd | O::Fmadds => {
+                let product = self.b.ins().fmul(a, c);
+                self.b.ins().fadd(product, b)
+            }
             O::Fmsub | O::Fmsubs | O::PsMsub => {
-                let negated = self.b.ins().fneg(b);
-                self.b.ins().fma(a, c, negated)
+                let product = self.b.ins().fmul(a, c);
+                self.b.ins().fsub(product, b)
             }
             O::Fnmadd | O::Fnmadds | O::PsNmadd => {
-                let sum = self.b.ins().fma(a, c, b);
+                let product = self.b.ins().fmul(a, c);
+                let sum = self.b.ins().fadd(product, b);
                 self.b.ins().fneg(sum)
             }
             O::Fnmsub | O::Fnmsubs | O::PsNmsub => {
-                let negated = self.b.ins().fneg(b);
-                let sum = self.b.ins().fma(a, c, negated);
+                let product = self.b.ins().fmul(a, c);
+                let sum = self.b.ins().fsub(product, b);
                 self.b.ins().fneg(sum)
             }
             _ => return None,
@@ -286,12 +322,14 @@ impl Emit<'_, '_> {
     /// `ps_muls*`/`ps_madds*`: both slots of `frA` scale by one slot of `frC`.
     pub(super) fn scaled(&mut self, i: Instr, scale_slot: usize, add: bool) {
         let c = self.fpr(i.rc_reg(), scale_slot);
+        let c = self.round25(c);
         let mut results = [None; 2];
         for (slot, result) in results.iter_mut().enumerate() {
             let a = self.fpr(i.ra(), slot);
             *result = Some(if add {
                 let b = self.fpr(i.rb(), slot);
-                self.b.ins().fma(a, c, b)
+                let product = self.b.ins().fmul(a, c);
+                self.b.ins().fadd(product, b)
             } else {
                 self.b.ins().fmul(a, c)
             });

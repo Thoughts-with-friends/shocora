@@ -23,6 +23,7 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+wiiu_memory = { workspace = true }
 wiiu_rpl = { workspace = true }
 wiiu_test_roms = { workspace = true }
 

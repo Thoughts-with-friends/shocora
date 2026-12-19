@@ -21,7 +21,7 @@
 
 use super::{
     ExecResult, Fault,
-    float::{arith, compare, round_single, with_sign},
+    float::{arith, compare, round_single, round25, with_sign},
     unimplemented,
 };
 use crate::{Bus, CpuState, Fpr, Instr, Opcode, StepEvent};
@@ -176,17 +176,30 @@ pub(super) fn execute<B: Bus>(op: Opcode, i: Instr, s: &mut CpuState, bus: &mut 
         | O::PsMsub
         | O::PsNmadd
         | O::PsNmsub
-        | O::PsSel
         | O::PsRes
         | O::PsRsqrte => {
             set_ps(s, d, arith(op, a.ps0, b.ps0, c.ps0), arith(op, a.ps1, b.ps1, c.ps1));
         }
         O::PsSum0 => set_ps(s, d, a.ps0 + b.ps1, c.ps1),
         O::PsSum1 => set_ps(s, d, c.ps0, a.ps0 + b.ps1),
-        O::PsMuls0 => set_ps(s, d, a.ps0 * c.ps0, a.ps1 * c.ps0),
-        O::PsMuls1 => set_ps(s, d, a.ps0 * c.ps1, a.ps1 * c.ps1),
-        O::PsMadds0 => set_ps(s, d, a.ps0.mul_add(c.ps0, b.ps0), a.ps1.mul_add(c.ps0, b.ps1)),
-        O::PsMadds1 => set_ps(s, d, a.ps0.mul_add(c.ps1, b.ps0), a.ps1.mul_add(c.ps1, b.ps1)),
+        // Cemu copies each slot as it is, without rounding
+        O::PsSel => {
+            s.fpr[d] = Fpr {
+                ps0: if a.ps0 >= 0.0 { c.ps0 } else { b.ps0 },
+                ps1: if a.ps1 >= 0.0 { c.ps1 } else { b.ps1 },
+            };
+        }
+        O::PsMuls0 | O::PsMuls1 | O::PsMadds0 | O::PsMadds1 => {
+            let scale = round25(if matches!(op, O::PsMuls0 | O::PsMadds0) { c.ps0 } else { c.ps1 });
+            let add = matches!(op, O::PsMadds0 | O::PsMadds1);
+            #[allow(clippy::suboptimal_flops, reason = "Cemu does not fuse")]
+            let (ps0, ps1) = if add {
+                (a.ps0 * scale + b.ps0, a.ps1 * scale + b.ps1)
+            } else {
+                (a.ps0 * scale, a.ps1 * scale)
+            };
+            set_ps(s, d, ps0, ps1);
+        }
         O::PsMerge00 => s.fpr[d] = Fpr { ps0: a.ps0, ps1: b.ps0 },
         O::PsMerge01 => s.fpr[d] = Fpr { ps0: a.ps0, ps1: b.ps1 },
         O::PsMerge10 => s.fpr[d] = Fpr { ps0: a.ps1, ps1: b.ps0 },

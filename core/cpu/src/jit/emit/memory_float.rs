@@ -347,6 +347,14 @@ impl Emit<'_, '_> {
                 let wide = self.b.ins().uextend(I64, value);
                 let upper = self.b.ins().iconst(I64, 0xFFF8_0000_0000_0000_u64 as i64);
                 let bits = self.b.ins().bor(wide, upper);
+                // Cemu: plus 1 in the upper word when a negative input gives 0
+                let input = self.b.ins().bitcast(I64, MemFlagsData::new(), b);
+                let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, input, 0);
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
+                let flag = self.b.ins().band(negative, zero);
+                let flag = self.b.ins().uextend(I64, flag);
+                let flag = self.b.ins().ishl_imm_u(flag, 32);
+                let bits = self.b.ins().bor(bits, flag);
                 let result = self.b.ins().bitcast(F64, MemFlagsData::new(), bits);
                 self.set_fpr(rd, 0, result);
             }
@@ -358,13 +366,16 @@ impl Emit<'_, '_> {
                 self.store32(ea, low);
             }
             O::Fsel if !i.rc() => {
+                // Cemu copies the whole register, both slots
                 let a = self.fpr(ra, 0);
-                let b = self.fpr(rb, 0);
-                let c = self.fpr(i.rc_reg(), 0);
                 let zero = self.b.ins().f64const(0.0);
                 let positive = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, zero);
-                let value = self.b.ins().select(positive, c, b);
-                self.set_fpr(rd, 0, value);
+                for slot in 0..2 {
+                    let b = self.fpr(rb, slot);
+                    let c = self.fpr(i.rc_reg(), slot);
+                    let value = self.b.ins().select(positive, c, b);
+                    self.set_fpr(rd, slot, value);
+                }
             }
 
             // ---- Paired singles ----
@@ -448,7 +459,9 @@ impl Emit<'_, '_> {
                     let positive = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, zero);
                     *out = self.b.ins().select(positive, c, b);
                 }
-                self.set_paired(i, slots[0], slots[1]);
+                // Cemu copies each slot as it is, without rounding
+                self.set_fpr(rd, 0, slots[0]);
+                self.set_fpr(rd, 1, slots[1]);
             }
             O::PsMuls0 if !i.rc() => self.scaled(i, 0, false),
             O::PsMuls1 if !i.rc() => self.scaled(i, 1, false),

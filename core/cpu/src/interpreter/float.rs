@@ -26,27 +26,50 @@ pub(super) fn round_single(value: f64) -> f64 {
     f64::from(value as f32)
 }
 
+/// Cemu's `roundTo25BitAccuracy`: the multiplier of single-precision products keeps 25
+/// mantissa bits, rounded half up, as Espresso's multiplier does.
+pub(super) fn round25(value: f64) -> f64 {
+    let v = value.to_bits();
+    f64::from_bits((v & 0xFFFF_FFFF_F800_0000).wrapping_add(v & 0x0800_0000))
+}
+
 /// Bit pattern hardware leaves in the upper word of `fctiw` results.
 const FCTIW_UPPER: u64 = 0xFFF8_0000_0000_0000;
 
-/// Rounding modes of FPSCR[RN].
-fn to_int32(value: f64, rounding: u32) -> u32 {
-    if value.is_nan() {
-        return 0x8000_0000;
-    }
-    let rounded = match rounding {
-        0 => value.round_ties_even(),
-        1 => value.trunc(),
-        2 => value.ceil(),
-        _ => value.floor(),
-    };
-    if rounded >= 2_147_483_647.0 {
-        0x7FFF_FFFF
-    } else if rounded <= -2_147_483_648.0 {
-        0x8000_0000
+/// `(sint32)value` as x86 converts it: truncated, and `0x80000000` for NaN or out of range.
+fn x86_truncate(value: f64) -> i32 {
+    if value.is_nan() || value >= 2_147_483_648.0 || value < -2_147_483_648.0 {
+        i32::MIN
     } else {
-        rounded as i32 as u32
+        value as i32
     }
+}
+
+/// `fctiw` / `fctiwz` as Cemu computes them: `fctiwz` truncates; `fctiw` rounds to nearest
+/// with Cemu's own method (whatever FPSCR[RN] says), which takes positive halves down.
+/// The upper word is `0xFFF80000`, plus 1 when the result is 0 from a negative input.
+fn fctiw(value: f64, truncate: bool) -> u64 {
+    let v: u64 = if value > f64::from(0x7FFF_FFFF) {
+        0x7FFF_FFFF
+    } else if value < -2_147_483_648.0 {
+        0x8000_0000
+    } else if truncate {
+        u64::from(x86_truncate(value) as u32)
+    } else {
+        let t = value + 0.5;
+        let mut i = x86_truncate(t);
+        let frac = t - f64::from(i);
+        if frac < 0.0 || (frac == 0.0 && value > 0.0) {
+            i = i.wrapping_sub(1);
+        }
+        // Cemu widens the int32 to uint64: negative results keep their upper bits set
+        i64::from(i) as u64
+    };
+    let mut bits = FCTIW_UPPER | v;
+    if v == 0 && value.to_bits() >> 63 != 0 {
+        bits |= 0x1_0000_0000;
+    }
+    bits
 }
 
 /// Compares two values, writing CR field `field` and FPSCR[FPCC].
@@ -199,18 +222,37 @@ pub(crate) fn fres_espresso(input: f64) -> f64 {
     f64::from_bits(x + (u64::from(sum) << 29))
 }
 
-/// Arithmetic shared by double, single and paired-single forms.
+/// Arithmetic shared by double, single and paired-single forms, as Cemu computes it:
+/// products and sums round separately (no fused multiply-add), and single-precision and
+/// paired-single products take `c` through [`round25`]. Single results still need rounding.
+#[allow(clippy::suboptimal_flops, reason = "Cemu (MSVC /fp:precise) does not fuse")]
 pub(super) fn arith(op: Opcode, a: f64, b: f64, c: f64) -> f64 {
     use Opcode as O;
+    let single = matches!(
+        op,
+        O::Fmuls
+            | O::Fmadds
+            | O::Fmsubs
+            | O::Fnmadds
+            | O::Fnmsubs
+            | O::PsMul
+            | O::PsMadd
+            | O::PsMsub
+            | O::PsNmadd
+            | O::PsNmsub
+    );
+    let c = if single { round25(c) } else { c };
     match op {
         O::Fadd | O::Fadds | O::PsAdd => a + b,
         O::Fsub | O::Fsubs | O::PsSub => a - b,
         O::Fmul | O::Fmuls | O::PsMul => a * c,
         O::Fdiv | O::Fdivs | O::PsDiv => a / b,
-        O::Fmadd | O::Fmadds | O::PsMadd => a.mul_add(c, b),
-        O::Fmsub | O::Fmsubs | O::PsMsub => a.mul_add(c, -b),
-        O::Fnmadd | O::Fnmadds | O::PsNmadd => -a.mul_add(c, b),
-        O::Fnmsub | O::Fnmsubs | O::PsNmsub => -a.mul_add(c, -b),
+        // ps_madd rounds the product to single precision before the add
+        O::PsMadd => round_single(a * c) + b,
+        O::Fmadd | O::Fmadds => a * c + b,
+        O::Fmsub | O::Fmsubs | O::PsMsub => a * c - b,
+        O::Fnmadd | O::Fnmadds | O::PsNmadd => -(a * c + b),
+        O::Fnmsub | O::Fnmsubs | O::PsNmsub => -(a * c - b),
         O::Fres | O::PsRes => fres_espresso(b),
         O::Frsqrte | O::PsRsqrte => frsqrte_espresso(b),
         O::Fsel | O::PsSel => {
@@ -250,15 +292,13 @@ pub(super) fn execute(op: Opcode, i: Instr, s: &mut CpuState) -> ExecResult {
         | O::Fmsub
         | O::Fnmadd
         | O::Fnmsub
-        | O::Frsqrte
-        | O::Fsel => {
+        | O::Frsqrte => {
             s.fpr[d].ps0 = arith(op, fa, fb, fc);
         }
+        // Cemu copies the whole register, both slots
+        O::Fsel => s.fpr[d] = if fa >= 0.0 { s.fpr[c] } else { s.fpr[b] },
         O::Frsp => s.fpr[d] = Fpr::splat(round_single(fb)),
-        O::Fctiw | O::Fctiwz => {
-            let rounding = if op == O::Fctiwz { 1 } else { s.fpscr & 3 };
-            s.fpr[d].ps0 = f64::from_bits(FCTIW_UPPER | u64::from(to_int32(fb, rounding)));
-        }
+        O::Fctiw | O::Fctiwz => s.fpr[d].ps0 = f64::from_bits(fctiw(fb, op == O::Fctiwz)),
         O::Fmr | O::Fneg | O::Fabs | O::Fnabs => s.fpr[d].ps0 = with_sign(fb, op),
         O::Fcmpu | O::Fcmpo => compare(s, i.crfd(), fa, fb),
         O::Mffs => s.fpr[d].ps0 = f64::from_bits(u64::from(s.fpscr)),
