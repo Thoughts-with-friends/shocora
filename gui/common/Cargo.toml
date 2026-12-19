@@ -11,7 +11,12 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+# Starts titles on crates/cemu (the Cemu port) instead of core/.
+cemu = ["dep:cemu"]
+
 [dependencies]
+cemu = { workspace = true, optional = true }
 cpal = "0.17"
 shocora_render = { workspace = true }
 gilrs = "0.11"

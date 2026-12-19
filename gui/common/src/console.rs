@@ -303,6 +303,10 @@ impl EmuThread {
         match command {
             ConsoleCommand::Load(path) => {
                 self.paused = false;
+                // Feature `cemu`: the title starts on crates/cemu, the Cemu port.
+                #[cfg(feature = "cemu")]
+                let result = cemu::cafe::cafe_system::load_title(&path);
+                #[cfg(not(feature = "cemu"))]
                 let result = self.emulator.load_title(&path);
                 let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 match result {

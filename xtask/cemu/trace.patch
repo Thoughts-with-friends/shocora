@@ -1,0 +1,610 @@
+diff --git i/src/Cafe/CafeSystem.cpp w/src/Cafe/CafeSystem.cpp
+index 4b67fb9..3270baf 100644
+--- i/src/Cafe/CafeSystem.cpp
++++ w/src/Cafe/CafeSystem.cpp
+@@ -21,6 +21,7 @@
+ #include "Cafe/OS/libs/coreinit/coreinit_IPC.h"
+ #include "Cafe/OS/libs/snd_core/ax.h"
+ #include "Cafe/OS/RPL/rpl.h"
++#include "Cafe/OS/RPL/rpl_structs.h"
+ #include "Cafe/HW/Latte/Core/Latte.h"
+ #include "Cafe/Filesystem/FST/FST.h"
+ #include "Common/FileStream.h"
+@@ -168,6 +169,35 @@ void LoadMainExecutable()
+ 		// RPX
+ 		RPLLoader_AddDependency(_pathToExecutable.c_str(), true);
+ 		applicationRPX = RPLLoader_LoadFromMemory(rpxData, rpxSize, (char*)_pathToExecutable.c_str());
++		// shocora: CEMU_SNAPSHOT=<file> writes the main module's regions right after loading
++		if (const char* snapPath = getenv("CEMU_SNAPSHOT"); snapPath && applicationRPX)
++		{
++			if (FILE* f = fopen(snapPath, "wb"))
++			{
++				auto u32 = [f](uint32 v) { fwrite(&v, 4, 1, f); };
++				fwrite("CSNP", 4, 1, f);
++				u32(1); // version
++				u32(applicationRPX->entrypoint);
++				u32(applicationRPX->patchCRC);
++				u32(RPLLoader_GetSDA1Base());
++				u32(RPLLoader_GetSDA2Base());
++				const uint32 regions[3][2] = {
++					{applicationRPX->regionMappingBase_text.GetMPTR(), applicationRPX->regionSize_text},
++					{applicationRPX->regionMappingBase_data, applicationRPX->regionSize_data},
++					{applicationRPX->regionMappingBase_loaderInfo, applicationRPX->regionSize_loaderInfo},
++				};
++				u32(3);
++				for (auto& r : regions)
++				{
++					u32(r[0]);
++					u32(r[1]);
++					if (r[0] != 0 && r[1] != 0)
++						fwrite(memory_getPointerFromVirtualOffset(r[0]), 1, r[1], f);
++				}
++				fclose(f);
++				cemuLog_log(LogType::Force, "shocora snapshot written");
++			}
++		}
+ 		if (!applicationRPX)
+ 		{
+ 			WindowSystem::ShowErrorDialog(_tr("Failed to run this title because the executable is damaged"));
+@@ -393,6 +423,42 @@ void cemu_initForGame()
+ 	uint32 linkTimeStart = GetTickCount();
+ 	RPLLoader_UpdateDependencies();
+ 	RPLLoader_Link();
++	// shocora: CEMU_SNAPSHOT_LINKED=<file> writes the main module after linking,
++	// CEMU_EXPORTS=<file> the HLE export tables
++	if (const char* p = getenv("CEMU_EXPORTS"))
++	{
++		void osLib_shocoraDumpTables(const char* path);
++		osLib_shocoraDumpTables(p);
++	}
++	if (const char* snapPath = getenv("CEMU_SNAPSHOT_LINKED"); snapPath && applicationRPX)
++	{
++		if (FILE* f = fopen(snapPath, "wb"))
++		{
++			auto u32 = [f](uint32 v) { fwrite(&v, 4, 1, f); };
++			fwrite("CSNP", 4, 1, f);
++			u32(1);
++			u32(applicationRPX->entrypoint);
++			u32(applicationRPX->patchCRC);
++			u32(RPLLoader_GetSDA1Base());
++			u32(RPLLoader_GetSDA2Base());
++			const uint32 regions[4][2] = {
++				{applicationRPX->regionMappingBase_text.GetMPTR(), applicationRPX->regionSize_text},
++				{applicationRPX->regionMappingBase_data, applicationRPX->regionSize_data},
++				{applicationRPX->regionMappingBase_loaderInfo, applicationRPX->regionSize_loaderInfo},
++				{MEMORY_CODE_TRAMPOLINE_AREA_ADDR, MEMORY_CODE_TRAMPOLINE_AREA_SIZE},
++			};
++			u32(4);
++			for (auto& r : regions)
++			{
++				u32(r[0]);
++				u32(r[1]);
++				if (r[0] != 0 && r[1] != 0)
++					fwrite(memory_getPointerFromVirtualOffset(r[0]), 1, r[1], f);
++			}
++			fclose(f);
++			cemuLog_log(LogType::Force, "shocora linked snapshot written");
++		}
++	}
+ 	RPLLoader_NotifyControlPassedToApplication();
+ 	uint32 linkTime = GetTickCount() - linkTimeStart;
+ 	cemuLog_log(LogType::Force, "RPL link time: {}ms", linkTime);
+diff --git i/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp w/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp
+index 547472a..e244bb7 100644
+--- i/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp
++++ w/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp
+@@ -3,6 +3,120 @@
+ #include "Cafe/HW/Espresso/Debugger/Debugger.h"
+ #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
+ 
++// shocora trace (xtask/cemu/trace.patch): records every interpreted instruction with the
++// register state before and after it and the guest memory it read and wrote.
++// CEMU_TRACE=<file> enables it (and keeps the recompiler out), CEMU_TRACE_SKIP=<n> skips the
++// first n instructions, CEMU_TRACE_STEPS=<n> records n instructions (default 200000),
++// CEMU_TRACE_EVERY=<n> records only every n-th instruction after the skipped ones (default 1).
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++
++namespace shocora_trace
++{
++#pragma pack(push, 1)
++	struct State
++	{
++		uint32 ip;
++		uint32 gpr[32];
++		uint64 fpr[32][2];
++		uint32 cr;
++		uint32 xer;
++		uint32 lr;
++		uint32 ctr;
++		uint32 fpscr;
++		uint32 ugqr[8];
++		uint32 reservedMemAddr;
++		uint32 reservedMemValue;
++	};
++	struct Access
++	{
++		uint8 kind; // 0 read, 1 write
++		uint8 size;
++		uint32 addr;
++		uint64 value;
++	};
++#pragma pack(pop)
++
++	static constexpr uint32 MAX_ACCESS = 64;
++	static thread_local Access t_access[MAX_ACCESS];
++	static thread_local uint32 t_accessCount = 0;
++	static thread_local bool t_active = false;
++
++	static std::atomic<int> s_enabled{-1};
++	static FILE* s_file = nullptr;
++	static uint64 s_skip = 0;
++	static uint64 s_steps = 200000;
++	static uint64 s_every = 1;
++	static std::atomic<uint64> s_recorded{0};
++	static std::atomic<uint64> s_counter{0};
++	static std::mutex s_mutex;
++
++	static bool IsEnabled()
++	{
++		if (s_enabled < 0)
++		{
++			std::unique_lock _l(s_mutex);
++			if (s_enabled < 0)
++			{
++				const char* path = getenv("CEMU_TRACE");
++				if (path && *path)
++					s_file = fopen(path, "wb");
++				if (const char* v = getenv("CEMU_TRACE_SKIP"))
++					s_skip = strtoull(v, nullptr, 10);
++				if (const char* v = getenv("CEMU_TRACE_STEPS"))
++					s_steps = strtoull(v, nullptr, 10);
++				if (const char* v = getenv("CEMU_TRACE_EVERY"))
++					s_every = std::max<uint64>(1, strtoull(v, nullptr, 10));
++				if (s_file)
++				{
++					const uint32 header[2] = {0x43525443 /* CTRC */, 1};
++					fwrite(header, sizeof(header), 1, s_file);
++				}
++				s_enabled = s_file ? 1 : 0;
++			}
++		}
++		return s_enabled == 1;
++	}
++
++	static inline void Log(uint8 kind, uint8 size, uint32 addr, uint64 value)
++	{
++		if (t_active && t_accessCount < MAX_ACCESS)
++			t_access[t_accessCount++] = {kind, size, addr, value};
++	}
++
++	static void Capture(PPCInterpreter_t* hCPU, State& s)
++	{
++		s.ip = hCPU->instructionPointer;
++		for (int i = 0; i < 32; i++)
++		{
++			s.gpr[i] = hCPU->gpr[i];
++			s.fpr[i][0] = hCPU->fpr[i].fp0int;
++			s.fpr[i][1] = hCPU->fpr[i].fp1int;
++		}
++		uint32 cr = 0;
++		for (int i = 0; i < 32; i++)
++			cr |= (uint32)(hCPU->cr[i] & 1) << (31 - i);
++		s.cr = cr;
++		s.xer = PPCInterpreter_getXER(hCPU);
++		s.lr = hCPU->spr.LR;
++		s.ctr = hCPU->spr.CTR;
++		s.fpscr = hCPU->fpscr;
++		for (int i = 0; i < 8; i++)
++			s.ugqr[i] = hCPU->spr.UGQR[i];
++		s.reservedMemAddr = hCPU->reservedMemAddr;
++		s.reservedMemValue = hCPU->reservedMemValue;
++	}
++}
++
++#define SHOCORA_TRACE(kind, size, addr, value) shocora_trace::Log(kind, size, addr, (uint64)(value))
++
++bool shocoraTrace_isEnabled()
++{
++	return shocora_trace::IsEnabled();
++}
++
+ class PPCItpCafeOSUsermode
+ {
+ public:
+@@ -19,6 +133,7 @@ public:
+ 		uint64 v = *(uint64*)&vf;
+ 		uint32 v1 = v & 0xFFFFFFFF;
+ 		uint32 v2 = v >> 32;
++		SHOCORA_TRACE(1, 8, address, v);
+ 		uint8* ptr = memory_getPointerFromVirtualOffset(address);
+ 		*(uint32*)(ptr + 4) = CPU_swapEndianU32(v1);
+ 		*(uint32*)(ptr + 0) = CPU_swapEndianU32(v2);
+@@ -26,21 +141,25 @@ public:
+ 
+ 	inline static void ppcMem_writeDataU64(PPCInterpreter_t* hCPU, uint32 address, uint64 v)
+ 	{
++		SHOCORA_TRACE(1, 8, address, v);
+ 		*(uint64*)(memory_getPointerFromVirtualOffset(address)) = CPU_swapEndianU64(v);
+ 	}
+ 
+ 	inline static void ppcMem_writeDataU32(PPCInterpreter_t* hCPU, uint32 address, uint32 v)
+ 	{
++		SHOCORA_TRACE(1, 4, address, v);
+ 		*(uint32*)(memory_getPointerFromVirtualOffset(address)) = CPU_swapEndianU32(v);
+ 	}
+ 
+ 	inline static void ppcMem_writeDataU16(PPCInterpreter_t* hCPU, uint32 address, uint16 v)
+ 	{
++		SHOCORA_TRACE(1, 2, address, v);
+ 		*(uint16*)(memory_getPointerFromVirtualOffset(address)) = CPU_swapEndianU16(v);
+ 	}
+ 
+ 	inline static void ppcMem_writeDataU8(PPCInterpreter_t* hCPU, uint32 address, uint8 v)
+ 	{
++		SHOCORA_TRACE(1, 1, address, v);
+ 		*(uint8*)(memory_getPointerFromVirtualOffset(address)) = v;
+ 	}
+ 	
+@@ -51,6 +170,7 @@ public:
+ 		v[0] = *(uint32*)(memory_getPointerFromVirtualOffset(address) + 4);
+ 		v[0] = CPU_swapEndianU32(v[0]);
+ 		v[1] = CPU_swapEndianU32(v[1]);
++		SHOCORA_TRACE(0, 8, address, *(uint64*)v);
+ 		return *(double*)v;
+ 	}
+ 
+@@ -58,39 +178,46 @@ public:
+ 	{
+ 		uint32 v = *(uint32*)(memory_getPointerFromVirtualOffset(address));
+ 		v = CPU_swapEndianU32(v);
++		SHOCORA_TRACE(0, 4, address, v);
+ 		return *(float*)&v;
+ 	}
+ 
+ 	inline static uint64 ppcMem_readDataU64(PPCInterpreter_t* hCPU, uint32 address)
+ 	{
+ 		uint64 v = *(uint64*)(memory_getPointerFromVirtualOffset(address));
++		SHOCORA_TRACE(0, 8, address, CPU_swapEndianU64(v));
+ 		return CPU_swapEndianU64(v);
+ 	}
+ 
+ 	inline static uint32 ppcMem_readDataU32(PPCInterpreter_t* hCPU, uint32 address)
+ 	{
+ 		uint32 v = *(uint32*)(memory_getPointerFromVirtualOffset(address));
++		SHOCORA_TRACE(0, 4, address, CPU_swapEndianU32(v));
+ 		return CPU_swapEndianU32(v);
+ 	}
+ 
+ 	inline static uint16 ppcMem_readDataU16(PPCInterpreter_t* hCPU, uint32 address)
+ 	{
+ 		uint16 v = *(uint16*)(memory_getPointerFromVirtualOffset(address));
++		SHOCORA_TRACE(0, 2, address, CPU_swapEndianU16(v));
+ 		return CPU_swapEndianU16(v);
+ 	}
+ 
+ 	inline static uint8 ppcMem_readDataU8(PPCInterpreter_t* hCPU, uint32 address)
+ 	{
++		SHOCORA_TRACE(0, 1, address, *(uint8*)(memory_getPointerFromVirtualOffset(address)));
+ 		return *(uint8*)(memory_getPointerFromVirtualOffset(address));
+ 	}
+ 
+ 	inline static uint64 ppcMem_readDataFloatEx(PPCInterpreter_t* hCPU, uint32 addr)
+ 	{
++		SHOCORA_TRACE(0, 4, addr, _swapEndianU32(*(uint32*)(memory_base + addr)));
+ 		return ConvertToDoubleNoFTZ(_swapEndianU32(*(uint32*)(memory_base + addr)));
+ 	}
+ 
+ 	inline static void ppcMem_writeDataFloatEx(PPCInterpreter_t* hCPU, uint32 addr, uint64 value)
+ 	{
++		SHOCORA_TRACE(1, 4, addr, ConvertToSingleNoFTZ(value));
+ 		*(uint32*)(memory_base + addr) = _swapEndianU32(ConvertToSingleNoFTZ(value));
+ 	}
+ 
+@@ -1254,7 +1381,40 @@ public:
+ // - Paired single mode is always enabled
+ void PPCInterpreterSlim_executeInstruction(PPCInterpreter_t* hCPU)
+ {
++	if (!shocora_trace::IsEnabled()) [[likely]]
++	{
++		PPCInterpreterContainer<PPCItpCafeOSUsermode>::executeInstruction(hCPU);
++		return;
++	}
++	using namespace shocora_trace;
++	uint64 index = s_counter.fetch_add(1);
++	if (index < s_skip || ((index - s_skip) % s_every) != 0 || s_recorded.load() >= s_steps)
++	{
++		PPCInterpreterContainer<PPCItpCafeOSUsermode>::executeInstruction(hCPU);
++		return;
++	}
++	if (s_recorded.fetch_add(1) + 1 == s_steps)
++	{
++		std::unique_lock _l(s_mutex);
++		fflush(s_file);
++		cemuLog_log(LogType::Force, "shocora trace: {} instructions written", s_steps);
++	}
++	State pre, post;
++	Capture(hCPU, pre);
++	uint32 opcode = PPCItpCafeOSUsermode::memory_readCodeU32(hCPU, hCPU->instructionPointer);
++	uint32 coreIndex = PPCInterpreter_getCoreIndex(hCPU);
++	t_accessCount = 0;
++	t_active = true;
+ 	PPCInterpreterContainer<PPCItpCafeOSUsermode>::executeInstruction(hCPU);
++	t_active = false;
++	Capture(hCPU, post);
++	std::unique_lock _l(s_mutex);
++	fwrite(&coreIndex, 4, 1, s_file);
++	fwrite(&opcode, 4, 1, s_file);
++	fwrite(&pre, sizeof(State), 1, s_file);
++	fwrite(&post, sizeof(State), 1, s_file);
++	fwrite(&t_accessCount, 4, 1, s_file);
++	fwrite(t_access, sizeof(Access), t_accessCount, s_file);
+ }
+ 
+ // Full interpreter, supports most PowerPC features
+diff --git i/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp w/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp
+index ea7bb03..85cb387 100644
+--- i/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp
++++ w/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterLoadStore.hpp
+@@ -71,6 +71,7 @@ static void PPCInterpreter_STWCX(PPCInterpreter_t* hCPU, uint32 Opcode)
+ 			wordPtr = _rawPtrToAtomic((uint32be*)memory_getPointerFromVirtualOffset(ea));
+ 		}
+ 		uint32be newValue = hCPU->gpr[rS];
++		SHOCORA_TRACE(0, 4, ea, (uint32)wordPtr->load());
+ 		if (!wordPtr->compare_exchange_strong(reservedValue, newValue))
+ 		{
+ 			// failed
+@@ -80,6 +81,7 @@ static void PPCInterpreter_STWCX(PPCInterpreter_t* hCPU, uint32 Opcode)
+ 		}
+ 		else
+ 		{
++			SHOCORA_TRACE(1, 4, ea, (uint32)newValue);
+ 			// success, new value has been written
+ 			ppc_setCRBit(hCPU, CR_BIT_LT, 0);
+ 			ppc_setCRBit(hCPU, CR_BIT_GT, 0);
+@@ -1163,6 +1165,8 @@ static void PPCInterpreter_DCBZ(PPCInterpreter_t* hCPU, uint32 Opcode)
+ 	}
+ 	else
+ 	{
++		for (uint32 i = 0; i < 0x20; i += 8)
++			SHOCORA_TRACE(1, 8, ea + i, 0);
+ 		memset((void*)memory_getPointerFromVirtualOffset(ea), 0x00, 0x20);
+ 	}
+ 
+diff --git i/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp w/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+index 6be50ec..2189d1a 100644
+--- i/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
++++ w/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+@@ -142,8 +142,12 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
+ 	}
+ }
+ 
++bool shocoraTrace_isEnabled(); // shocora trace, PPCInterpreterImpl.cpp
++
+ void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 enterAddress)
+ {
++	if (shocoraTrace_isEnabled())
++		return;
+ 	cemu_assert_debug(hCPU->instructionPointer == enterAddress);
+ 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
+ 		return;
+@@ -157,6 +161,8 @@ void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 e
+ 
+ void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress)
+ {
++	if (shocoraTrace_isEnabled())
++		return;
+ 	cemu_assert_debug(hCPU->instructionPointer == enterAddress);
+ 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
+ 		return;
+diff --git i/src/Cafe/OS/RPL/rpl.cpp w/src/Cafe/OS/RPL/rpl.cpp
+index 19df085..44a704c 100644
+--- i/src/Cafe/OS/RPL/rpl.cpp
++++ w/src/Cafe/OS/RPL/rpl.cpp
+@@ -2121,6 +2121,10 @@ void RPLLoader_LoadDependency(RPLDependency* dependency)
+ 	// if its a HLE module then notify that it has been mapped
+ 	if (dependency->rplHLEModule)
+ 	{
++		{
++			void shocora_sysarea_log(const char* fmt, ...);
++			shocora_sysarea_log("M %s\n", dependency->rplHLEModule->GetName().data());
++		}
+ 		dependency->rplHLEModule->RPLMapped();
+ 		// load chained dependencies
+ 		// this is necessary for something like HLE GX2.rpl which uses TCL.rpl functions
+diff --git i/src/Cafe/OS/common/OSCommon.cpp w/src/Cafe/OS/common/OSCommon.cpp
+index 8358e7d..5fc23a1 100644
+--- i/src/Cafe/OS/common/OSCommon.cpp
++++ w/src/Cafe/OS/common/OSCommon.cpp
+@@ -186,3 +186,17 @@ void osLib_returnFromFunction64(PPCInterpreter_t* hCPU, uint64 returnValue64)
+ 	hCPU->gpr[4] = (returnValue64>>0)&0xFFFFFFFF;
+ 	hCPU->instructionPointer = hCPU->spr.LR;
+ }
++
++// shocora: writes the HLE export tables (function index order, data pointers) as text
++void osLib_shocoraDumpTables(const char* path)
++{
++	FILE* f = fopen(path, "wb");
++	if (!f)
++		return;
++	if (s_osFunctionTable)
++		for (auto& it : *s_osFunctionTable)
++			fprintf(f, "F %d %s\n", (int)it.hleFunc, it.name.c_str());
++	for (auto& it : osDataTable)
++		fprintf(f, "D %08x %08x %08x %08x %08x\n", it.libHashA, it.libHashB, it.funcHashA, it.funcHashB, it.vPtr);
++	fclose(f);
++}
+diff --git i/src/Cafe/OS/libs/coreinit/coreinit_MEM.cpp w/src/Cafe/OS/libs/coreinit/coreinit_MEM.cpp
+index ba3dea1..7e805da 100644
+--- i/src/Cafe/OS/libs/coreinit/coreinit_MEM.cpp
++++ w/src/Cafe/OS/libs/coreinit/coreinit_MEM.cpp
+@@ -15,6 +15,19 @@ static std::unique_ptr<VHeap> s_cosSysHeap;
+ static std::mutex s_allocatorMtx;
+ 
+ // deprecated
++// shocora: CEMU_SYSAREA=<file> logs every system area allocation
++void shocora_sysarea_log(const char* fmt, ...)
++{
++	static FILE* f = []() -> FILE* { const char* p = getenv("CEMU_SYSAREA"); return p ? fopen(p, "w") : nullptr; }();
++	if (!f)
++		return;
++	va_list args;
++	va_start(args, fmt);
++	vfprintf(f, fmt, args);
++	va_end(args);
++	fflush(f);
++}
++
+ MPTR coreinit_allocFromSysArea(uint32 size, uint32 alignment)
+ {
+ 	std::unique_lock _(s_allocatorMtx);
+@@ -25,6 +38,7 @@ MPTR coreinit_allocFromSysArea(uint32 size, uint32 alignment)
+ 	if (!r)
+ 		cemuLog_log(LogType::Force, "Ran out of system memory");
+ 	cemu_assert(r);
++	shocora_sysarea_log("A %08x %08x %08x\n", size, alignment, r.GetMPTR());
+ 	return r.GetMPTR();
+ }
+ 
+@@ -32,6 +46,7 @@ void coreinit_freeToSysArea(MPTR mem)
+ {
+ 	cemu_assert(mem != MPTR_NULL);
+ 	std::unique_lock _(s_allocatorMtx);
++	shocora_sysarea_log("F %08x\n", mem);
+ 	s_cosSysHeap->free(MEMPTR<void>(mem).GetPtr());
+ }
+ 
+diff --git i/src/Cafe/OS/libs/coreinit/coreinit_MEM_ExpHeap.cpp w/src/Cafe/OS/libs/coreinit/coreinit_MEM_ExpHeap.cpp
+index fa98349..ccb5f90 100644
+--- i/src/Cafe/OS/libs/coreinit/coreinit_MEM_ExpHeap.cpp
++++ w/src/Cafe/OS/libs/coreinit/coreinit_MEM_ExpHeap.cpp
+@@ -6,6 +6,21 @@
+ 
+ namespace coreinit
+ {
++	// shocora: CEMU_EXPHEAP=<file> logs every ExpHeap call that changes a heap
++	static void shocora_expheap_log(const char* fmt, ...)
++	{
++		static std::mutex mtx;
++		static FILE* f = []() -> FILE* { const char* p = getenv("CEMU_EXPHEAP"); return p ? fopen(p, "w") : nullptr; }();
++		if (!f)
++			return;
++		std::unique_lock _l(mtx);
++		va_list args;
++		va_start(args, fmt);
++		vfprintf(f, fmt, args);
++		va_end(args);
++		fflush(f);
++	}
++	static uint32 shocora_mptr(const void* p) { return p ? memory_getVirtualOffsetFromPointer(const_cast<void*>(p)) : 0; }
+ 	#define MBLOCK_TYPE_FREE ('FR')
+ 	#define MBLOCK_TYPE_USED ('UD')
+ 
+@@ -432,13 +447,14 @@ MEMHeapHandle MEMCreateExpHeapEx(void* startAddress, uint32 size, uint32 createF
+ 	MEMHeapHandle result = _MEMExpHeap_InitHeap((void*)alignedStart, (void*)alignedEnd, createFlags);
+ 	if (result)
+ 		MEMHeapTable_Add(result);
+-
++	shocora_expheap_log("C %08x %08x %08x %08x\n", shocora_mptr(startAddress), size, createFlags, shocora_mptr(result));
+ 	return result;
+ }
+ 
+ void* MEMDestroyExpHeap(MEMHeapHandle heap)
+ {
+ 	IsValidExpHeapHandle_(heap);
++	shocora_expheap_log("D %08x\n", shocora_mptr(heap));
+ 	MEMBaseDestroyHeap(heap);
+ 	MEMHeapTable_Remove(heap);
+ 	return heap;
+@@ -472,6 +488,7 @@ void* MEMAllocFromExpHeapEx(MEMHeapHandle heap, uint32 size, sint32 alignment)
+ 	{
+ 		mem = _MEMExpHeap_AllocFromHead(heap, size, alignment);
+ 	}
++	shocora_expheap_log("A %08x %08x %08x %08x\n", shocora_mptr(heap), size, (uint32)alignment, shocora_mptr(mem));
+ 
+ 	heap->ReleaseLock();
+ 
+@@ -496,6 +513,7 @@ void MEMFreeToExpHeap(MEMHeapHandle heap, void* mem)
+ 
+ 		_MEMExpHeap_RemoveMBlock(&expHeap->expHeapHead.chainUsedBlocks, mBlock);
+ 		_MEMExpHeap_RecycleRegion(&expHeap->expHeapHead.chainFreeBlocks, &region);
++		shocora_expheap_log("F %08x %08x\n", shocora_mptr(heap), shocora_mptr(mem));
+ 
+ 		heap->ReleaseLock();
+ 	}
+@@ -509,6 +527,7 @@ uint16 MEMSetAllocModeForExpHeap(MEMHeapHandle heap, uint16 mode)
+ 	MEMExpHeapHead2* expHeap = (MEMExpHeapHead2*)heap;
+ 	const uint16 oldMode = expHeap->expHeapHead.fields & 0x1;
+ 	expHeap->expHeapHead.fields |= (mode & 0x1);
++	shocora_expheap_log("M %08x %04x\n", shocora_mptr(heap), mode);
+ 
+ 	heap->ReleaseLock();
+ 
+@@ -555,6 +574,7 @@ uint32 MEMAdjustExpHeap(MEMHeapHandle heap)
+ 			newSize = (uint32)(newHeapEnd - (uintptr_t)heap);
+ 		}
+ 	}
++	shocora_expheap_log("J %08x %08x\n", shocora_mptr(heap), newSize);
+ 
+ 	heap->ReleaseLock();
+ 
+@@ -647,6 +667,7 @@ uint32 MEMResizeForMBlockExpHeap(MEMHeapHandle heap, void* memBlock, uint32 size
+ 	{
+ 		newSize = dataSize;
+ 	}
++	shocora_expheap_log("R %08x %08x %08x %08x\n", shocora_mptr(heap), shocora_mptr(memBlock), size, newSize);
+ 
+ 	heap->ReleaseLock();
+ 
+@@ -727,6 +748,7 @@ uint16 MEMSetGroupIDForExpHeap(MEMHeapHandle heap, uint16 groupId)
+ 	MEMExpHeapHead2* expHeap = (MEMExpHeapHead2*)heap;
+ 	const uint16 oldGroupId = expHeap->expHeapHead.groupID;
+ 	expHeap->expHeapHead.groupID = groupId;
++	shocora_expheap_log("G %08x %04x\n", shocora_mptr(heap), groupId);
+ 
+ 	heap->ReleaseLock();
+ 
+diff --git i/src/Common/CafeStaticVar.cpp w/src/Common/CafeStaticVar.cpp
+index 22bb124..fe3e3af 100644
+--- i/src/Common/CafeStaticVar.cpp
++++ w/src/Common/CafeStaticVar.cpp
+@@ -80,6 +80,12 @@ void CafeStaticData::Allocate()
+ 		m_allocation = MEMPTR<void>(allocOffset).GetPtr();
+ 	}
+ 	cemu_assert(m_allocation);
++	{
++		void shocora_sysarea_log(const char* fmt, ...);
++		shocora_sysarea_log("S %d %08x %08x %08x %u\n", (int)m_mode, size, alignment, MEMPTR<void>(m_allocation).GetMPTR(), (uint32)m_vars->size());
++		for (auto& var : *m_vars)
++			shocora_sysarea_log("V %08x %08x %s\n", var->ShocoraSize(), var->ShocoraAlignment(), var->ShocoraTypeName());
++	}
+ 	uint32 offset = 0;
+ 	for (auto& var : *m_vars)
+ 	{
+diff --git i/src/Common/CafeStaticVar.h w/src/Common/CafeStaticVar.h
+index 403c828..0abaa14 100644
+--- i/src/Common/CafeStaticVar.h
++++ w/src/Common/CafeStaticVar.h
+@@ -44,6 +44,11 @@ protected:
+ private:
+ 	friend class CafeStaticData;
+ 	virtual void Initialize() = 0;
++public:
++	virtual const char* ShocoraTypeName() const = 0;
++	uint32 ShocoraSize() const { return m_size; }
++	uint32 ShocoraAlignment() const { return m_alignment; }
++private:
+ 	CafeStaticData* m_owner{};
+ 	CafeStaticVarBase* m_next{};
+ 	uint32 m_size;
+@@ -129,6 +134,8 @@ private:
+ 		return GetPtr();
+ 	}
+ 
++	const char* ShocoraTypeName() const override { return typeid(T).name(); }
++
+ 	void Initialize() override
+ 	{
+ 		if (m_initializer)

@@ -20,3 +20,5 @@ save/
 
 # Documents
 docs/design/
+# Values captured from Cemu (derived from ROMs)
+/cemu_ref/

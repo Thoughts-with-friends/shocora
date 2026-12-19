@@ -11,6 +11,10 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+# Starts titles on crates/cemu (the Cemu port) instead of core/: cargo run -p shocora --features cemu
+cemu = ["shocora_gui_common/cemu"]
+
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wayland", "wgpu", "x11"] }
 env_logger = "0.11"

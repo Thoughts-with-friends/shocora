@@ -1,0 +1,36 @@
+[package]
+name = "cemu"
+description = "Hand port of Cemu's core (D:\\Soft\\C++\\Cemu, commit 2065d6a), same layout as Cemu's src/"
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+publish = false
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+default = ["log"]
+# Routes cemu_log! to the `log` crate. Without it every log macro compiles to nothing.
+log = ["dep:log"]
+
+[dependencies]
+crc32fast = { workspace = true }
+flate2 = { workspace = true }
+glam = { workspace = true }
+lock_api = { workspace = true }
+parking_lot = { workspace = true }
+roxmltree = { workspace = true }
+log = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Input_XboxController"] }
+
+[dev-dependencies]
+cemu_ref = { workspace = true }
+
+[lints]
+workspace = true

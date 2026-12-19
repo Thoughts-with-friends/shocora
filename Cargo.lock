@@ -744,6 +744,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cemu"
+version = "0.0.6"
+dependencies = [
+ "cemu_ref",
+ "crc32fast",
+ "flate2",
+ "glam",
+ "lock_api",
+ "log",
+ "parking_lot",
+ "roxmltree",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cemu_ref"
+version = "0.0.6"
+dependencies = [
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1872,6 +1895,12 @@ dependencies = [
  "log",
  "xml-rs",
 ]
+
+[[package]]
+name = "glam"
+version = "0.30.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
 
 [[package]]
 name = "glifo"
@@ -4029,6 +4058,7 @@ dependencies = [
 name = "shocora_gui_common"
 version = "0.0.6"
 dependencies = [
+ "cemu",
  "cpal",
  "gilrs",
  "hidapi",

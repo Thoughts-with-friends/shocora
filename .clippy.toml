@@ -2,3 +2,5 @@
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
+# f32 vectors cannot overflow; the crates/ integer rule does not apply to them
+arithmetic-side-effects-allowed = ["glam::Vec2", "glam::f32::Vec2", "glam::f32::vec2::Vec2"]

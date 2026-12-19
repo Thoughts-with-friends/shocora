@@ -1,5 +1,6 @@
 //! `cargo xtask <build|run|test> [--release] [--toolchain gnu|msvc|<name>]
 //!     [--graphics wgpu|vulkan|opengl] [-- ARGS...]`
+//! `cargo xtask lint-crates`: checks the integer rule of `crates/` (see `lint_crates.rs`).
 //! `cargo xtask icon`: makes the PNG and ICO icons from `gui/egui/assets/shocora.svg`.
 //! `cargo xtask <patch|minor|major> [-m MESSAGE]...`: bumps the version and releases it
 //! (see `release.rs`).
@@ -13,6 +14,7 @@
 //! xtask itself is linked by the toolchain that starts it, so with no MSVC linker installed:
 //! `cargo +stable-x86_64-pc-windows-gnu xtask build`.
 mod icon;
+mod lint_crates;
 mod release;
 
 use std::process::{Command, ExitCode};
@@ -20,6 +22,7 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "usage: cargo xtask <build|run|test> [--release] [--toolchain gnu|msvc|<name>]
            [--graphics wgpu|vulkan|opengl] [-- ARGS...]
        cargo xtask icon
+       cargo xtask lint-crates
        cargo xtask <patch|minor|major> [-m MESSAGE]...";
 
 /// Rustup toolchain for a `--toolchain` value.
@@ -36,6 +39,16 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+
+    if task == "lint-crates" {
+        return match lint_crates::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if task == "icon" {
         return match icon::run() {

@@ -13,6 +13,7 @@ rust-version = "1.95"
 default-members = ["gui/egui"]
 members = [
   "core/*",
+  "crates/*",
   "gui/*",
   "tests",
   "xtask",
@@ -33,6 +34,18 @@ bitflags = "2.13"
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2"
+toml = "0.9"
+crc32fast = "1.5"
+flate2 = "1.1"
+glam = "0.30"
+lock_api = "0.4"
+parking_lot = "0.12"
+roxmltree = "0.21"
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+
+# Cemu port (crates/). Never depends on core/.
+cemu = { path = "./crates/cemu" }
+cemu_ref = { path = "./crates/cemu_ref" }
 
 # core crates (split per Wii U hardware block / system software layer)
 wiiu_cafe_os = { path = "./core/cafe_os" }
