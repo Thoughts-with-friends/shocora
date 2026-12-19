@@ -83,10 +83,16 @@ pub fn dispatch(ctx: &mut HleContext<'_>, index: u32) -> HleResult {
     // A callback can borrow the core of a thread that is already blocked; its
     // calls did not block and keep their results.
     let blocked_before = ctx.os.coreinit.threads.current_is_blocked();
+    let logged = CallLog::begin(ctx);
     call(ctx, index)?;
     let callback_switched = ctx.os.callbacks.generation != generation;
-    if !callback_switched && !blocked_before && ctx.os.coreinit.threads.current_is_blocked() {
+    let blocked =
+        !callback_switched && !blocked_before && ctx.os.coreinit.threads.current_is_blocked();
+    if blocked {
         (ctx.cpu.gpr[3], ctx.cpu.gpr[4], ctx.cpu.fpr[1]) = arguments;
+    } else if let Some(logged) = logged {
+        // A blocked call runs again later and is logged when it completes.
+        logged.finish(ctx, index);
     }
     // Scheduling waits until no callback is borrowing the core.
     if !ctx.os.callback_active_on(ctx.cpu.core_id()) {
@@ -133,6 +139,50 @@ fn call(ctx: &mut HleContext<'_>, index: u32) -> HleResult {
     }
     ctx.os.registry.record_trace(index, lr, arg, ctx.cpu.gpr[3]);
     result
+}
+
+/// `SHOCORA_HLELOG=<file>`: one line per completed call, `thread library.name r3 r4 r5 r6 lr
+/// result`, as the Cemu trace build's `CEMU_HLELOG` writes, to compare the two runs.
+struct CallLog {
+    thread: u32,
+    registers: [u32; 5],
+}
+
+type LogFile = std::sync::Mutex<std::io::BufWriter<std::fs::File>>;
+
+fn log_file() -> Option<&'static LogFile> {
+    static FILE: std::sync::OnceLock<Option<LogFile>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("SHOCORA_HLELOG")?;
+        let file = std::fs::File::create(path).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::new(file)))
+    })
+    .as_ref()
+}
+
+impl CallLog {
+    fn begin(ctx: &HleContext<'_>) -> Option<Self> {
+        log_file()?;
+        let r = &ctx.cpu.gpr;
+        Some(Self {
+            thread: ctx.os.coreinit.threads.current,
+            registers: [r[3], r[4], r[5], r[6], ctx.cpu.lr],
+        })
+    }
+
+    fn finish(self, ctx: &HleContext<'_>, index: u32) {
+        use std::io::Write as _;
+        let Some(file) = log_file() else { return };
+        let [r3, r4, r5, r6, lr] = self.registers;
+        let name = ctx.os.registry.name_of(index).replacen("::", ".", 1);
+        let line = format!(
+            "{:08x} {name} {r3:08x} {r4:08x} {r5:08x} {r6:08x} {lr:08x} {:08x}\n",
+            self.thread, ctx.cpu.gpr[3]
+        );
+        if let Ok(mut file) = file.lock() {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
 }
 
 /// Callers listed per call of a function in `SHOCORA_TRACE_HLE`.

@@ -238,6 +238,22 @@ const READ_SUCCESS: i32 = 0;
 #[hle_export(lib = "vpad", name = "VPADInit")]
 fn vpad_init(_ctx: &mut HleContext<'_>) {}
 
+/// `SHOCORA_PRESS_A_READS=n` presses A for n `VPADRead` calls, releases it for n, and so on:
+/// input that follows the guest rather than host time, like the Cemu trace build's
+/// `CEMU_PRESS_A`, so both runs see the same presses.
+fn scripted_a() -> u32 {
+    static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let period = *PERIOD.get_or_init(|| {
+        std::env::var("SHOCORA_PRESS_A_READS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    if period == 0 {
+        return 0;
+    }
+    let read = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if (read / period).is_multiple_of(2) { wiiu_peripherals::VpadButtons::A.bits() } else { 0 }
+}
+
 /// Returns the number of samples written (one: the latest state).
 #[hle_export(lib = "vpad", name = "VPADRead")]
 fn vpad_read(
@@ -267,7 +283,7 @@ fn vpad_read(
     }
     ctx.memory.fill(base, VPAD_STATUS_SIZE, 0)?;
     let pad = ctx.os.gamepad;
-    let mut held = pad.held_with_stick_directions().bits();
+    let mut held = pad.held_with_stick_directions().bits() | scripted_a();
     let now = ctx.os.timebase.ticks_since_boot();
     let (trigger, release) = repeat_and_edges(&mut ctx.os.vpad.channels[0], &mut held, now);
     ctx.memory.write_u32(base + offset::HOLD, held)?;
