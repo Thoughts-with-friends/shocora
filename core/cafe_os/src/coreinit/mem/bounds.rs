@@ -41,21 +41,21 @@ fn write_area(
     Ok(())
 }
 
-/// Returns 0 on success, -1 for unknown memory types.
+/// Writes the area of `memory_type` (0 and 0 for unknown types). Returns nothing, leaving r3
+/// as it was, as Cemu's `OSGetMemBound` does.
 #[hle_export(lib = "coreinit", name = "OSGetMemBound")]
 fn os_get_mem_bound(
     ctx: &mut HleContext<'_>,
     memory_type: u32,
     address_out: GuestPtr<u32>,
     size_out: GuestPtr<u32>,
-) -> Result<i32, HleError> {
+) -> Result<(), HleError> {
     let area = match memory_type {
         MEMORY_TYPE_MEM1 => (MEM1.start, MEM1.size),
         MEMORY_TYPE_MEM2 => ctx.os.coreinit.heaps.mem2_bounds(),
-        _ => return Ok(-1),
+        _ => (0, 0),
     };
-    write_area(ctx, address_out, size_out, area)?;
-    Ok(0)
+    write_area(ctx, address_out, size_out, area)
 }
 
 /// The whole bucket; returns `true` because the title is always in the foreground.
@@ -91,10 +91,12 @@ mod tests {
     #[test]
     fn reports_memory_areas() {
         let mut env = TestEnv::new();
-        assert_eq!(env.call("coreinit", "OSGetMemBound", &[1, SCRATCH, SCRATCH + 4]), 0);
+        // r3 is left as it was, as in Cemu.
+        assert_eq!(env.call("coreinit", "OSGetMemBound", &[1, SCRATCH, SCRATCH + 4]), 1);
         assert_eq!(env.memory.read_u32(SCRATCH).unwrap(), MEM1.start);
         assert_eq!(env.memory.read_u32(SCRATCH + 4).unwrap(), MEM1.size);
-        assert_eq!(env.call("coreinit", "OSGetMemBound", &[9, SCRATCH, 0]) as i32, -1);
+        assert_eq!(env.call("coreinit", "OSGetMemBound", &[9, SCRATCH, 0]), 9);
+        assert_eq!(env.memory.read_u32(SCRATCH).unwrap(), 0);
         assert_eq!(env.call("coreinit", "OSGetForegroundBucket", &[SCRATCH, SCRATCH + 4]), 1);
         assert_eq!(env.memory.read_u32(SCRATCH).unwrap(), FOREGROUND.start);
     }

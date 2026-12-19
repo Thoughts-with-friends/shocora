@@ -33,18 +33,50 @@ const POOL_SIZE: u32 = 0x1000;
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct ProcUiState {
     pub running: bool,
+    /// `ProcUIInit`/`ProcUIInitEx` ran once: Cemu sets ProcUI up only the first time.
+    #[serde(default)]
+    pub initialized: bool,
     /// Save callback set by `ProcUIInit`/`ProcUIInitEx`/`ProcUISetSaveCallback`.
     pub save_callback: (u32, u32),
 }
 
+/// Stack of each ProcUI thread (Cemu's `s_coreThreadStackSize`).
+const THREAD_STACK_SIZE: u32 = 0x2000;
+/// ProcUI threads: one per core and the background one.
+const THREADS: u32 = 4;
+/// `sizeof(ProcUIInternalCallbackEntry)`.
+const CALLBACK_ENTRY_SIZE: u32 = 0x70;
+/// `ProcUICallbackId::COUNT`.
+const CALLBACK_TYPES: u32 = 6;
+
+/// Takes `size` bytes from the default heap as `MEMAllocFromDefaultHeap` does (0x40-aligned):
+/// ProcUI's memory comes from the title's heap in Cemu, which decides where the title's
+/// later blocks land.
+fn alloc_from_default_heap(ctx: &mut HleContext<'_>, size: u32) -> u32 {
+    ctx.os.coreinit.heaps.default_heap_mut().and_then(|heap| heap.alloc(size, 0x40)).unwrap_or(0)
+}
+
+fn init(ctx: &mut HleContext<'_>, save_callback: (u32, u32)) {
+    let first = !ctx.os.proc_ui.initialized;
+    ctx.os.proc_ui.running = true;
+    ctx.os.proc_ui.initialized = true;
+    ctx.os.proc_ui.save_callback = save_callback;
+    if first {
+        // Cemu's `RecreateProcUICoreThreads`: the stacks of its threads.
+        for _ in 0..THREADS {
+            alloc_from_default_heap(ctx, THREAD_STACK_SIZE);
+        }
+    }
+}
+
 #[hle_export(lib = "proc_ui", name = "ProcUIInit")]
 fn proc_ui_init(ctx: &mut HleContext<'_>, save_callback: u32) {
-    ctx.os.proc_ui = ProcUiState { running: true, save_callback: (save_callback, 0) };
+    init(ctx, (save_callback, 0));
 }
 
 #[hle_export(lib = "proc_ui", name = "ProcUIInitEx")]
 fn proc_ui_init_ex(ctx: &mut HleContext<'_>, save_callback: u32, argument: u32) {
-    ctx.os.proc_ui = ProcUiState { running: true, save_callback: (save_callback, argument) };
+    init(ctx, (save_callback, argument));
 }
 
 #[hle_export(lib = "proc_ui", name = "ProcUIShutdown")]
@@ -67,34 +99,42 @@ fn proc_ui_in_shutdown(_ctx: &mut HleContext<'_>) -> bool {
     false
 }
 
+/// Callbacks are not run yet; like Cemu, each takes an entry from the default heap.
 #[hle_export(lib = "proc_ui", name = "ProcUIRegisterCallback")]
 fn proc_ui_register_callback(
-    _ctx: &mut HleContext<'_>,
-    _message: u32,
+    ctx: &mut HleContext<'_>,
+    message: u32,
     _callback: u32,
     _param: u32,
     _priority: u32,
 ) {
+    if message < CALLBACK_TYPES {
+        alloc_from_default_heap(ctx, CALLBACK_ENTRY_SIZE);
+    }
 }
 
 #[hle_export(lib = "proc_ui", name = "ProcUIRegisterCallbackCore")]
 fn proc_ui_register_callback_core(
-    _ctx: &mut HleContext<'_>,
-    _message: u32,
+    ctx: &mut HleContext<'_>,
+    message: u32,
     _callback: u32,
     _param: u32,
     _priority: u32,
     _core: u32,
 ) {
+    if message < CALLBACK_TYPES {
+        alloc_from_default_heap(ctx, CALLBACK_ENTRY_SIZE);
+    }
 }
 
 #[hle_export(lib = "proc_ui", name = "ProcUIRegisterBackgroundCallback")]
 fn proc_ui_register_background_callback(
-    _ctx: &mut HleContext<'_>,
+    ctx: &mut HleContext<'_>,
     _callback: u32,
     _param: u32,
     _ticks: u64,
 ) {
+    alloc_from_default_heap(ctx, CALLBACK_ENTRY_SIZE);
 }
 
 #[hle_export(lib = "proc_ui", name = "ProcUIClearCallbacks")]

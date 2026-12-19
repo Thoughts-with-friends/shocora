@@ -48,6 +48,9 @@ pub struct FileInfo {
     pub strings_offset: u32,
     pub flags: u32,
     pub heap_size: u32,
+    /// Word at +0x4C: subtracted from `load_size` for the loader segment's size (Cemu's
+    /// `ukn4C`). Zero when the section is too short to hold it.
+    pub load_size_adjust: u32,
 }
 
 impl FileInfo {
@@ -71,6 +74,7 @@ impl FileInfo {
             strings_offset: field(12)?,
             flags: field(13)?,
             heap_size: field(14)?,
+            load_size_adjust: field(19).unwrap_or(0),
         })
     }
 

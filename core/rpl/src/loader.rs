@@ -118,6 +118,8 @@ impl Placement {
 const DATA_LINK_BASE: u32 = 0x1000_0000;
 /// Link-time start of the loader segment (exports, symbol tables).
 const LOAD_LINK_BASE: u32 = 0xC000_0000;
+/// Alignment of the data and loader regions (Cemu's `RPLLoader_AllocateDataSpace` calls).
+const PAGE_SIZE: u32 = 0x1000;
 
 /// Segments are identified by link-time address range, as the Cafe OS loader
 /// does: flags are unreliable (`.fexports` is marked executable but lives in
@@ -184,9 +186,21 @@ pub fn load(
             .map(|s| s.header.address + s.memory_size())
             .max()
             .unwrap_or(original_start);
-        let align = members.iter().map(|s| s.header.align).max().unwrap_or(4);
+        let mut align = members.iter().map(|s| s.header.align).max().unwrap_or(4);
         let extra = if kind == SegmentKind::Text { trampoline_space } else { 0 };
-        let size = original_end - original_start;
+        let mut size = original_end - original_start;
+        // Cemu sizes the data and loader regions from the file info and puts them on
+        // page boundaries, which decides where the default heap starts.
+        let info = &file.file_info;
+        let declared = match kind {
+            SegmentKind::Text => 0,
+            SegmentKind::Data => info.data_size,
+            SegmentKind::Load => info.load_size.saturating_sub(info.load_size_adjust),
+        };
+        if kind != SegmentKind::Text {
+            size = size.max(declared);
+            align = align.max(PAGE_SIZE);
+        }
         let base = allocator.allocate(kind, size + extra, align)?;
         if kind == SegmentKind::Text {
             trampolines = Trampolines::new(base + size.next_multiple_of(4), extra);

@@ -25,7 +25,7 @@
 //! code and system libraries, and starts the main thread. Terms such as HLE, JIT or shader are
 //! explained in `docs/guide/wiiu_term.md`.
 use wiiu_hle_macros::hle_export;
-use wiiu_mem_addr::{CODE, FOREGROUND, FOREGROUND_FREE_SIZE, LOADER, MEM1, MEM2};
+use wiiu_mem_addr::{CODE, FOREGROUND, FOREGROUND_FREE_SIZE, MEM1, MEM2};
 use wiiu_memory::{Memory, MemoryError};
 use wiiu_rpl::{LinearAllocator, LoadError, LoadedModule, RplFile, SegmentKind};
 
@@ -41,10 +41,12 @@ use crate::{
     hle::{HleContext, HleExport},
 };
 
-/// Minimum main-thread stack.
-const MIN_STACK_SIZE: u32 = 0x4_0000;
-/// The default heap starts on this boundary after the module's data.
-const HEAP_ALIGN: u32 = 0x1_0000;
+/// Stack of each core's default thread, the main thread being core 1's (Cemu's
+/// `OSGetDefaultThreadStack`).
+const DEFAULT_THREAD_STACK: u32 = 0x10_0000;
+/// The default heap starts on this boundary after the modules' data, as Cemu's
+/// `RPLLoader_GetDataAllocatorAddr` rounds it.
+const HEAP_ALIGN: u32 = 0x1000;
 
 /// Library of emulator-internal entry points.
 pub const INTERNAL_LIBRARY: &str = "shocora";
@@ -55,8 +57,8 @@ pub enum BootError {
     Load(#[from] LoadError),
     #[error(transparent)]
     Memory(#[from] MemoryError),
-    #[error("not enough MEM2 for a {0:#x}-byte main stack")]
-    NoStack(u32),
+    #[error("no room for the default heap at {0:#x}")]
+    NoHeap(u32),
 }
 
 /// Initial register state for the main thread.
@@ -139,7 +141,7 @@ impl CafeOs {
         rpx: &[u8],
     ) -> Result<BootInfo, BootError> {
         let file = RplFile::parse(rpx)?;
-        let mut allocator = LinearAllocator::new(CODE, MEM2, LOADER);
+        let mut allocator = LinearAllocator::with_load_after_data(CODE, MEM2);
         let module = wiiu_rpl::load(&file, name, memory, &mut allocator, &mut self.registry)?;
         log::info!("loaded {name}: entry {:#010x}, segments {:x?}", module.entry, module.segments);
         if let Some(&text) = module.segments.get(&SegmentKind::Text) {
@@ -149,10 +151,11 @@ impl CafeOs {
 
         let heap_start = allocator.cursor(SegmentKind::Data).next_multiple_of(HEAP_ALIGN);
         let heap_size = u32::try_from(MEM2.end() - u64::from(heap_start)).unwrap_or(0);
-        let stack_size = module.stack_size.max(MIN_STACK_SIZE);
-        let (stack, heaps) = self.create_base_heaps(memory, heap_start, heap_size, stack_size)?;
-
-        self.create_threads(memory, stack + stack_size, stack_size)?;
+        let heaps = self.create_base_heaps(memory, heap_start, heap_size)?;
+        // Cemu runs the main thread on core 1's default thread and its stack, whatever
+        // the module asks for; a larger request still gets its size.
+        let stack_size = module.stack_size.max(DEFAULT_THREAD_STACK);
+        let stack = self.create_threads(memory, stack_size)?;
         let (argc, argv) = self.write_arguments(memory, name)?;
 
         // Leave a back-chain slot at the top of the stack.
@@ -189,20 +192,18 @@ impl CafeOs {
 }
 
 impl CafeOs {
-    /// Creates the MEM1, foreground and MEM2 default heaps and allocates the
-    /// main stack from MEM2. Returns the stack and the address of a three-word
-    /// block holding the heap handles (the `__preinit_user` arguments).
+    /// Creates the MEM1, foreground and MEM2 default heaps. Returns the address of a
+    /// three-word block holding the heap handles (the `__preinit_user` arguments).
     fn create_base_heaps(
         &mut self,
         memory: &mut Memory,
         mem2_start: u32,
         mem2_size: u32,
-        stack_size: u32,
-    ) -> Result<(u32, u32), BootError> {
+    ) -> Result<u32, BootError> {
         use crate::coreinit::mem::{EXP_HEAP_HEADER, FRM_HEAP_HEADER, magic, write_header};
         let heaps = &mut self.coreinit.heaps;
         let mem2 =
-            heaps.create_expanded(mem2_start, mem2_size).ok_or(BootError::NoStack(stack_size))?;
+            heaps.create_expanded(mem2_start, mem2_size).ok_or(BootError::NoHeap(mem2_start))?;
         write_header(memory, mem2, magic::EXPANDED, EXP_HEAP_HEADER, (mem2 + mem2_size) & !3)?;
         // The default heap must work before `__preinit_user` runs.
         heaps.set_base(arena::MEM2, mem2);
@@ -220,16 +221,11 @@ impl CafeOs {
                 FOREGROUND.start + FOREGROUND_FREE_SIZE,
             )?;
         }
-        let stack = heaps
-            .default_heap_mut()
-            .and_then(|heap| heap.alloc(stack_size, 0x40))
-            .ok_or(BootError::NoStack(stack_size))?;
-
         let block = self.registry.allocate_data(12, 4);
         for (i, handle) in [mem1, foreground, mem2].into_iter().enumerate() {
             memory.write_u32(block + 4 * i as u32, handle)?;
         }
-        Ok((stack, block))
+        Ok(block)
     }
 
     /// Installs the heaps in `block` (MEM1, foreground, MEM2) as base heaps 0, 8 and 1.
@@ -270,18 +266,17 @@ impl CafeOs {
     }
 }
 
-/// Stack of each idle default thread (cores 0 and 2).
-const DEFAULT_THREAD_STACK: u32 = 0x1_0000;
-
 impl CafeOs {
     /// Registers the main thread (running on core 1) and the default threads
     /// of cores 0 and 2, which stay terminated until `OSRunThread` starts them.
+    /// Their stacks live in the OS area, as Cemu's do. Returns the main stack.
     fn create_threads(
         &mut self,
         memory: &mut Memory,
-        main_stack_top: u32,
         main_stack_size: u32,
-    ) -> Result<(), BootError> {
+    ) -> Result<u32, BootError> {
+        let main_stack = self.registry.allocate_data(main_stack_size, 0x40);
+        let main_stack_top = main_stack + main_stack_size;
         let main = self.registry.allocate_data(OS_THREAD_SIZE, 8);
         memory.write_u32(main + thread_offset::STACK_BASE, main_stack_top)?;
         memory.write_u32(main + thread_offset::STACK_END, main_stack_top - main_stack_size)?;
@@ -296,12 +291,7 @@ impl CafeOs {
         let mut defaults = [0; 3];
         for core in [0, 2] {
             let thread = self.registry.allocate_data(OS_THREAD_SIZE, 8);
-            let stack = self
-                .coreinit
-                .heaps
-                .default_heap_mut()
-                .and_then(|heap| heap.alloc(DEFAULT_THREAD_STACK, 0x40))
-                .ok_or(BootError::NoStack(DEFAULT_THREAD_STACK))?;
+            let stack = self.registry.allocate_data(DEFAULT_THREAD_STACK, 0x40);
             memory.write_u32(thread + thread_offset::STACK_BASE, stack + DEFAULT_THREAD_STACK)?;
             memory.write_u32(thread + thread_offset::STACK_END, stack)?;
             let mut record = ThreadRecord::new(wiiu_cpu::CpuState::new(core), MAIN_THREAD_PRIORITY);
@@ -312,16 +302,11 @@ impl CafeOs {
             self.coreinit.threads.threads.insert(thread, record);
             defaults[core as usize] = thread;
         }
-        let callback_stack = self
-            .coreinit
-            .heaps
-            .default_heap_mut()
-            .and_then(|heap| heap.alloc(CALLBACK_STACK_SIZE, 0x40))
-            .ok_or(BootError::NoStack(CALLBACK_STACK_SIZE))?;
+        let callback_stack = self.registry.allocate_data(CALLBACK_STACK_SIZE, 0x40);
         self.callbacks.stack_top = callback_stack + CALLBACK_STACK_SIZE;
         defaults[1] = main;
         self.coreinit.default_threads = defaults;
-        Ok(())
+        Ok(main_stack)
     }
 
     /// Guest copy of a default thread's name. Titles read it unchecked

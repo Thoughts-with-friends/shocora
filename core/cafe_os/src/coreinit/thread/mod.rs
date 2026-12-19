@@ -94,6 +94,25 @@ pub const fn core_from_attr(attr: u32, default: u32) -> u32 {
     }
 }
 
+/// Where a new thread's stack pointer starts, as in Cemu's `__OSThreadInit`: the top rounded
+/// down to 8, less the two words it clears ([`clear_stack_top`]).
+pub const fn initial_stack_pointer(stack_top: u32) -> u32 {
+    (stack_top & !7).wrapping_sub(8)
+}
+
+/// Clears the two words at a new thread's stack pointer, as Cemu's `__OSThreadInit` does.
+///
+/// # Errors
+/// Fails if the stack is not mapped.
+pub fn clear_stack_top(
+    memory: &mut wiiu_memory::Memory,
+    stack_top: u32,
+) -> Result<(), wiiu_memory::MemoryError> {
+    let sp = initial_stack_pointer(stack_top);
+    memory.write_u32(sp, 0)?;
+    memory.write_u32(sp + 4, 0)
+}
+
 /// Fresh register state for a thread starting at `entry`.
 pub fn new_context(
     parent: &CpuState,
@@ -107,7 +126,7 @@ pub fn new_context(
     let mut context = CpuState::new(core);
     context.pc = entry;
     context.lr = lr;
-    context.gpr[1] = (stack_top.wrapping_sub(16)) & !0xF;
+    context.gpr[1] = initial_stack_pointer(stack_top);
     context.gpr[2] = parent.gpr[2];
     context.gpr[3] = argc;
     context.gpr[4] = argv;
@@ -229,7 +248,7 @@ mod tests {
 
     /// Intent: a new thread starts at its entry with the PowerPC EABI set up: arguments in
     /// r3/r4, an aligned stack below its top, and the small data bases of its creator.
-    /// Pass: pc, lr, r1 (16-byte aligned, under the top), r2, r3, r4 and r13 are as set.
+    /// Pass: pc, lr, r1 (Cemu's: the top rounded down to 8, less 8), r2, r3, r4 and r13 are as set.
     #[test]
     fn new_threads_start_with_the_eabi_registers() {
         let mut parent = CpuState::new(1);
@@ -238,8 +257,7 @@ mod tests {
         let context =
             new_context(&parent, 2, 0x0200_0000, 1, 0x1000_0000, 0x1001_0007, 0x0E00_1040);
         assert_eq!((context.pc, context.lr), (0x0200_0000, 0x0E00_1040));
-        assert_eq!(context.gpr[1] % 16, 0);
-        assert!(context.gpr[1] < 0x1001_0007);
+        assert_eq!(context.gpr[1], 0x1000_FFF8);
         assert_eq!((context.gpr[2], context.gpr[13]), (0x1000_8000, 0x1056_8600));
         assert_eq!((context.gpr[3], context.gpr[4]), (1, 0x1000_0000));
         assert_eq!(context.core_id(), 2);

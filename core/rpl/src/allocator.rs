@@ -27,18 +27,36 @@ use crate::{LoadError, SegmentAllocator, SegmentKind};
 pub struct LinearAllocator {
     regions: [Region; 3],
     cursors: [u32; 3],
+    /// The loader segment follows the data in the data region, as in Cemu.
+    load_after_data: bool,
 }
 
 impl LinearAllocator {
     #[inline]
     pub const fn new(text: Region, data: Region, load: Region) -> Self {
-        Self { regions: [text, data, load], cursors: [text.start, data.start, load.start] }
+        Self {
+            regions: [text, data, load],
+            cursors: [text.start, data.start, load.start],
+            load_after_data: false,
+        }
     }
 
-    const fn slot(kind: SegmentKind) -> usize {
+    /// Like Cemu's `RPLLoader_AllocateDataSpace`: the loader segment is taken from the
+    /// data region, after the data.
+    #[inline]
+    pub const fn with_load_after_data(text: Region, data: Region) -> Self {
+        Self {
+            regions: [text, data, data],
+            cursors: [text.start, data.start, data.start],
+            load_after_data: true,
+        }
+    }
+
+    const fn slot(&self, kind: SegmentKind) -> usize {
         match kind {
             SegmentKind::Text => 0,
             SegmentKind::Data => 1,
+            SegmentKind::Load if self.load_after_data => 1,
             SegmentKind::Load => 2,
         }
     }
@@ -46,13 +64,13 @@ impl LinearAllocator {
     /// First free address of `kind`'s region.
     #[inline]
     pub const fn cursor(&self, kind: SegmentKind) -> u32 {
-        self.cursors[Self::slot(kind)]
+        self.cursors[self.slot(kind)]
     }
 }
 
 impl SegmentAllocator for LinearAllocator {
     fn allocate(&mut self, kind: SegmentKind, size: u32, align: u32) -> Result<u32, LoadError> {
-        let slot = Self::slot(kind);
+        let slot = self.slot(kind);
         let align = align.max(4).next_power_of_two();
         let start = self.cursors[slot].checked_next_multiple_of(align);
         let end = start.and_then(|s| s.checked_add(size));

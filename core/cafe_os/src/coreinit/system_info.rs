@@ -87,23 +87,33 @@ const SYS_HEAP_SIZE: u32 = 8 * 1024 * 1024;
 /// `coreinit_SysHeap.cpp`, so titles' heaps lose nothing.
 #[hle_export(lib = "coreinit", name = "OSAllocFromSystem")]
 fn os_alloc_from_system(ctx: &mut HleContext<'_>, size: u32, align: i32) -> u32 {
-    let coreinit = &mut ctx.os.coreinit;
-    if coreinit.sys_heap == 0 {
-        let start = ctx.os.registry.allocate_data(SYS_HEAP_SIZE, 0x1000);
-        coreinit.sys_heap = coreinit.heaps.create_expanded(start, SYS_HEAP_SIZE).unwrap_or(0);
-    }
-    let heap = coreinit.sys_heap;
-    let address = coreinit.heaps.expanded_mut(heap).and_then(|h| h.alloc(size, align));
-    address.unwrap_or_else(|| {
+    alloc_from_system(ctx.os, size, align).unwrap_or_else(|| {
         log::warn!("OSAllocFromSystem: cannot allocate {size:#x} bytes (align {align})");
         0
     })
 }
 
+/// Allocates from the system heap in the OS area, out of the title's sight (Cemu's
+/// system-area allocations).
+pub fn alloc_from_system(os: &mut crate::CafeOs, size: u32, align: i32) -> Option<u32> {
+    let coreinit = &mut os.coreinit;
+    if coreinit.sys_heap == 0 {
+        let start = os.registry.allocate_data(SYS_HEAP_SIZE, 0x1000);
+        coreinit.sys_heap = coreinit.heaps.create_expanded(start, SYS_HEAP_SIZE).unwrap_or(0);
+    }
+    let heap = coreinit.sys_heap;
+    coreinit.heaps.expanded_mut(heap).and_then(|h| h.alloc(size, align))
+}
+
+/// Returns a block of [`alloc_from_system`]; `false` if it is not one.
+pub fn free_to_system(os: &mut crate::CafeOs, address: u32) -> bool {
+    let heap = os.coreinit.sys_heap;
+    os.coreinit.heaps.expanded_mut(heap).is_some_and(|h| h.free(address))
+}
+
 #[hle_export(lib = "coreinit", name = "OSFreeToSystem")]
 fn os_free_to_system(ctx: &mut HleContext<'_>, address: u32) {
-    let heap = ctx.os.coreinit.sys_heap;
-    if address != 0 && !ctx.os.coreinit.heaps.expanded_mut(heap).is_some_and(|h| h.free(address)) {
+    if address != 0 && !free_to_system(ctx.os, address) {
         log::warn!("OSFreeToSystem: unknown block {address:#010x}");
     }
 }

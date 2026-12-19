@@ -40,15 +40,6 @@ const fn tv_size(mode: u32) -> (u32, u32) {
     }
 }
 
-/// `GX2BufferingMode` → number of buffers.
-const fn buffer_count(mode: u32) -> u32 {
-    match mode {
-        1 => 1,
-        4 => 3,
-        _ => 2,
-    }
-}
-
 #[hle_export(lib = "gx2", name = "GX2Init")]
 fn gx2_init(ctx: &mut HleContext<'_>, _attributes: GuestPtr<u32>) {
     ctx.os.gx2.initialized = true;
@@ -78,37 +69,68 @@ fn gx2_set_drc_enable(ctx: &mut HleContext<'_>, enable: bool) {
     ctx.os.gx2.drc_enabled = enable;
 }
 
+/// Bytes of `buffers` scan buffers of `width` x `height` in `format`, as Cemu's
+/// `GX2CalcTVSize`/`GX2CalcDRCSize` count them: a linear colour surface each, padded to its
+/// alignment, except after the last one.
+fn scan_buffers_size(width: u32, height: u32, format: u32, buffers: u32) -> u32 {
+    let mut surface = Gx2Surface {
+        dim: wiiu_gpu::addrlib::dim::D2,
+        width,
+        height,
+        depth: 1,
+        num_levels: 1,
+        format,
+        resource_flags: RESFLAG_TEXTURE | resource_flag::COLOR_BUFFER,
+        tile_mode: wiiu_gpu::addrlib::tile_mode::TM_LINEAR_GENERAL,
+        ..Gx2Surface::default()
+    };
+    surface.calc_size_and_alignment();
+    let alignment = surface.alignment.max(1);
+    let padding = (alignment - surface.image_size % alignment) % alignment;
+    (surface.image_size + padding).wrapping_mul(buffers).wrapping_sub(padding)
+}
+
+/// `GX2_RESFLAG_USAGE_TEXTURE`.
+const RESFLAG_TEXTURE: u32 = 1;
+
+/// Returns 0, as Cemu's does.
 #[hle_export(lib = "gx2", name = "GX2CalcTVSize")]
 fn gx2_calc_tv_size(
     ctx: &mut HleContext<'_>,
     mode: u32,
-    _format: u32,
+    format: u32,
     buffering: u32,
     size: GuestPtr<u32>,
     scale_needed: GuestPtr<u32>,
-) -> Result<(), HleError> {
-    let (width, height) = tv_size(mode);
-    size.write(ctx.memory, width * height * 4 * buffer_count(buffering))?;
+) -> Result<u32, HleError> {
+    let (width, height) = if mode == 0 { (0, 0) } else { tv_size(mode) };
+    // Cemu: modes under 720p take 4 buffers, interlaced 720 twice the space.
+    let buffers = if mode < 3 { 4 } else { buffering };
+    let interlaced = if mode == 4 { 2 } else { 1 };
+    let bytes = scan_buffers_size(width, height, format, buffers.wrapping_mul(interlaced));
+    size.write(ctx.memory, bytes)?;
     if !scale_needed.is_null() {
         scale_needed.write(ctx.memory, 0)?;
     }
-    Ok(())
+    Ok(0)
 }
 
+/// Returns 0, as Cemu's does.
 #[hle_export(lib = "gx2", name = "GX2CalcDRCSize")]
 fn gx2_calc_drc_size(
     ctx: &mut HleContext<'_>,
-    _mode: u32,
-    _format: u32,
+    mode: i32,
+    format: u32,
     buffering: u32,
     size: GuestPtr<u32>,
     scale_needed: GuestPtr<u32>,
-) -> Result<(), HleError> {
-    size.write(ctx.memory, 854 * 480 * 4 * buffer_count(buffering))?;
+) -> Result<u32, HleError> {
+    let (width, height) = if mode > 0 { (854, 480) } else { (0, 0) };
+    size.write(ctx.memory, scan_buffers_size(width, height, format, buffering))?;
     if !scale_needed.is_null() {
         scale_needed.write(ctx.memory, 0)?;
     }
-    Ok(())
+    Ok(0)
 }
 
 #[hle_export(lib = "gx2", name = "GX2GetSystemTVScanMode")]

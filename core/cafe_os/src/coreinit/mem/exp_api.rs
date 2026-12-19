@@ -299,10 +299,12 @@ mod tests {
 
         let heap = env.call("coreinit", "MEMCreateExpHeapEx", &[SCRATCH, 0x1000, 0]);
         let c = env.call("coreinit", "MEMAllocFromExpHeapEx", &[heap, 0x20, 4]);
-        assert_eq!(c, SCRATCH + EXP_HEAP_HEADER);
+        // Each block, free or used, has a header in front (Cemu's MBlock2_t).
+        let header = crate::coreinit::mem::exp_heap::BLOCK_HEADER;
+        assert_eq!(c, SCRATCH + EXP_HEAP_HEADER + header);
         assert_eq!(
             env.call("coreinit", "MEMGetAllocatableSizeForExpHeapEx", &[heap, 4]),
-            0x1000 - EXP_HEAP_HEADER - 0x20
+            0x1000 - EXP_HEAP_HEADER - 0x20 - 2 * header
         );
         assert_eq!(env.call("coreinit", "MEMFindContainHeap", &[c]), heap);
     }

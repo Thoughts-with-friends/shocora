@@ -71,6 +71,7 @@ fn create(
     }
     let lr = thread_return_stub(ctx)?;
     let core = core_from_attr(attr, ctx.cpu.core_id());
+    super::clear_stack_top(ctx.memory, stack_top)?;
     let context = new_context(ctx.cpu, core, entry, argc, argv, stack_top, lr);
     let mut record = ThreadRecord::new(context, priority);
     record.detached = attr & ATTR_DETACHED != 0;
@@ -78,9 +79,7 @@ fn create(
     // A thread created again at the same address starts with fresh TLS.
     if let Some(old) = ctx.os.coreinit.threads.threads.get(&thread).map(|r| r.context.tls_block) {
         if old != 0 {
-            if let Some(heap) = ctx.os.coreinit.heaps.default_heap_mut() {
-                heap.free(old);
-            }
+            crate::coreinit::system_info::free_to_system(ctx.os, old);
         }
     }
     ctx.memory.fill(thread, super::OS_THREAD_SIZE, 0)?;
@@ -197,6 +196,7 @@ fn os_run_thread(
     let lr = thread_return_stub(ctx)?;
     let parent = ctx.cpu.clone();
     let stack_top = ctx.memory.read_u32(thread + offset::STACK_BASE)?;
+    super::clear_stack_top(ctx.memory, stack_top)?;
     let started = with_thread(ctx, thread, |record| {
         if record.state != ThreadState::Moribund {
             return false;
@@ -333,8 +333,9 @@ fn tls_get_addr(ctx: &mut HleContext<'_>, index: GuestPtr<u32>) -> Result<u32, H
     if block != 0 {
         return Ok(block + offset);
     }
+    // From the OS area, as Cemu's `coreinit_allocFromSysArea`: the title's heaps lose nothing.
     let size = image.size.max(4);
-    let block = match ctx.os.coreinit.heaps.default_heap_mut().and_then(|h| h.alloc(size, 0x20)) {
+    let block = match crate::coreinit::system_info::alloc_from_system(ctx.os, size, 0x20) {
         Some(block) => block,
         None => ctx.os.registry.allocate_data(size, 0x20),
     };
@@ -401,23 +402,26 @@ fn os_set_thread_specific(ctx: &mut HleContext<'_>, slot: u32, value: u32) {
 }
 
 /// Moves a thread to the first core in `mask` (takes effect when it next runs).
+/// Changes the affinity bits of the thread's attributes, keeping the others (detached, ...).
+/// Returns `true`, as Cemu's does.
 #[hle_export(lib = "coreinit", name = "OSSetThreadAffinity")]
 fn os_set_thread_affinity(
     ctx: &mut HleContext<'_>,
     thread: u32,
     mask: u32,
 ) -> Result<bool, HleError> {
+    let attr = ctx.memory.read_u8(thread + offset::ATTR)?;
     #[allow(clippy::cast_possible_truncation)]
-    ctx.memory.write_u8(thread + offset::ATTR, (mask & 7) as u8)?;
+    ctx.memory.write_u8(thread + offset::ATTR, (attr & !7) | (mask & 7) as u8)?;
     let current = ctx.os.coreinit.threads.current;
     let core = core_from_attr(mask, ctx.cpu.core_id());
     if thread == current {
         ctx.cpu.spr[wiiu_cpu::state::spr::UPIR as usize] = core;
     }
-    Ok(with_thread(ctx, thread, |record| {
+    with_thread(ctx, thread, |record| {
         record.context.spr[wiiu_cpu::state::spr::UPIR as usize] = core;
-    })?
-    .is_some())
+    })?;
+    Ok(true)
 }
 
 #[hle_export(lib = "coreinit", name = "OSGetThreadAffinity")]

@@ -52,8 +52,8 @@ const SYS_PROD_GAME_REGION: u32 = 0x0B;
 const UC_PARAM_SIZE: u32 = 0x54;
 const UC_PARAM_RESULT: u32 = 0x50;
 
-/// Handle returned by `MCP_Open` / `UCOpen` (any non-negative value works).
-const HANDLE: i32 = 1;
+/// Handle returned by `MCP_Open` / `UCOpen`: Cemu's `MCP_FAKE_HANDLE`.
+const HANDLE: i32 = 0x10;
 
 #[hle_export(lib = "coreinit", name = "MCP_Open")]
 fn mcp_open(_ctx: &mut HleContext<'_>) -> i32 {

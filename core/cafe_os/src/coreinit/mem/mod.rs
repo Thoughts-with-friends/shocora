@@ -36,8 +36,8 @@ use std::collections::BTreeMap;
 pub use exp_heap::ExpHeap;
 pub use frm_heap::FrmHeap;
 
-/// `sizeof(MEMExpHeap)`.
-pub const EXP_HEAP_HEADER: u32 = 0x7C;
+/// `sizeof(MEMExpHeapHead2)` in Cemu.
+pub const EXP_HEAP_HEADER: u32 = 0x54;
 /// `sizeof(MEMFrmHeap)`.
 pub const FRM_HEAP_HEADER: u32 = 0x4C;
 
@@ -128,7 +128,7 @@ impl HeapTable {
     /// area, so all of it can be handed out. Blocks are kept as an expanded heap keeps them.
     pub fn create_block(&mut self, handle: u32, start: u32, end: u32) -> Option<u32> {
         let size = end.checked_sub(start).filter(|size| *size > 0)?;
-        self.heaps.insert(handle, Heap::Expanded(ExpHeap::new(start, size)));
+        self.heaps.insert(handle, Heap::Expanded(ExpHeap::headerless(start, size)));
         Some(handle)
     }
 
@@ -228,7 +228,7 @@ mod tests {
         let exp = table.create_expanded(0x1000, 0x1000).unwrap();
         table.set_base(arena::MEM2, exp);
         let block = table.default_heap_mut().unwrap().alloc(0x10, 4).unwrap();
-        assert_eq!(block, 0x1000 + EXP_HEAP_HEADER);
+        assert_eq!(block, 0x1000 + EXP_HEAP_HEADER + exp_heap::BLOCK_HEADER);
         assert_eq!(table.find_containing(block), Some(exp));
         assert!(table.frame_mut(exp).is_none());
         assert!(table.destroy(exp).is_none(), "base heaps survive destroy");
