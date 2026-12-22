@@ -32,8 +32,11 @@ use wiiu_rpl::{ImportKind, ImportResolver};
 
 use crate::hle::{HleExport, HleFn};
 
-/// First half of the HLE region holds call stubs, the second half data.
+/// Call stubs fill the last MiB of the HLE region. The start holds coreinit's
+/// static data at Cemu's addresses, then the data the bump allocator hands out.
 const STUB_AREA_SIZE: u32 = 0x10_0000;
+#[allow(clippy::cast_possible_truncation)]
+const STUB_AREA_START: u32 = (HLE.end() - STUB_AREA_SIZE as u64) as u32;
 const STUB_SIZE: u32 = 8;
 /// Calls kept by the crash trace.
 const TRACE_LENGTH: usize = 48;

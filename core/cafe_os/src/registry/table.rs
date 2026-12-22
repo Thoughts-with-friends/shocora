@@ -38,8 +38,8 @@ impl HleRegistry {
             traced: Vec::new(),
             trace: std::collections::VecDeque::new(),
             pending: Vec::new(),
-            stub_cursor: HLE.start,
-            data_cursor: HLE.start + STUB_AREA_SIZE,
+            stub_cursor: STUB_AREA_START,
+            data_cursor: crate::coreinit::static_data::END,
         }
     }
 

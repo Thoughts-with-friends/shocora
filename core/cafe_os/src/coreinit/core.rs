@@ -50,14 +50,12 @@ const BUS_CLOCK: u32 = 248_625_000;
 const CORE_CLOCK: u32 = 1_243_125_000;
 /// L2 cache size per core (core 1 has 2 MiB).
 const L2_SIZES: [u32; 3] = [0x8_0000, 0x20_0000, 0x8_0000];
-/// `sizeof(OSSystemInfo)`.
-const SYSTEM_INFO_SIZE: u32 = 0x20;
 
 /// Pointer to the static `OSSystemInfo`, created on first use.
 #[hle_export(lib = "coreinit", name = "OSGetSystemInfo")]
 fn os_get_system_info(ctx: &mut HleContext<'_>) -> Result<u32, HleError> {
     if ctx.os.coreinit.system_info == 0 {
-        let info = ctx.os.registry.allocate_data(SYSTEM_INFO_SIZE, 8);
+        let info = super::static_data::SYSTEM_INFO;
         ctx.memory.write_u32(info, BUS_CLOCK)?;
         ctx.memory.write_u32(info + 4, CORE_CLOCK)?;
         ctx.memory.write_u64(info + 8, 0)?;

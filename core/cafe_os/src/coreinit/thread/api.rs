@@ -233,24 +233,23 @@ fn os_resume_thread(ctx: &mut HleContext<'_>, thread: u32) -> Result<i32, HleErr
 /// `OSSuspendThread` for a caller that holds the scheduler lock (the machine lock here).
 #[hle_export(lib = "coreinit", name = "__OSSuspendThreadNolock")]
 fn os_suspend_thread_nolock(ctx: &mut HleContext<'_>, thread: u32) -> Result<(), HleError> {
-    os_suspend_thread(ctx, thread).map(drop)
+    os_suspend_thread(ctx, thread)
 }
 
+/// Returns nothing, as in Cemu (r3 keeps the thread pointer).
 #[hle_export(lib = "coreinit", name = "OSSuspendThread")]
-fn os_suspend_thread(ctx: &mut HleContext<'_>, thread: u32) -> Result<i32, HleError> {
+fn os_suspend_thread(ctx: &mut HleContext<'_>, thread: u32) -> Result<(), HleError> {
     let current = ctx.os.coreinit.threads.current;
-    let previous = with_thread(ctx, thread, |record| {
-        let previous = record.suspend_count;
+    with_thread(ctx, thread, |record| {
         record.suspend_count += 1;
         if matches!(record.state, ThreadState::Ready | ThreadState::Running) {
             record.state = ThreadState::Suspended;
         }
-        previous
     })?;
     if thread == current {
         ctx.os.coreinit.threads.request(Reschedule::Block);
     }
-    Ok(previous.unwrap_or(0))
+    Ok(())
 }
 
 /// Waits for `thread` to terminate and returns its exit value through `exit_out`.

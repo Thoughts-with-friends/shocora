@@ -2,9 +2,8 @@
 //!
 //! ```text
 //!  MEM2: [ .data/.bss of the RPX | default (expanded) heap ............. ]
-//!                                   └ main thread stack is its first block
 //!  MEM1: [ frame heap (base heap 0) ]   FOREGROUND: [ frame heap (base heap 2) | OS ]
-//!  HLE:  [ call stubs | OSThread of main thread, data imports ...        ]
+//!  HLE:  [ coreinit statics (default threads + stacks) | data ... | call stubs ]
 //! ```
 //!
 //! ## Where this file sits
@@ -33,9 +32,9 @@ use crate::{
     CafeOs,
     coreinit::{
         mem::arena,
+        static_data,
         thread::{
-            MAIN_THREAD_PRIORITY, OS_THREAD_SIZE, ThreadRecord, ThreadState,
-            offset as thread_offset, sync_guest,
+            MAIN_THREAD_PRIORITY, ThreadRecord, ThreadState, offset as thread_offset, sync_guest,
         },
     },
     hle::{HleContext, HleExport},
@@ -43,7 +42,7 @@ use crate::{
 
 /// Stack of each core's default thread, the main thread being core 1's (Cemu's
 /// `OSGetDefaultThreadStack`).
-const DEFAULT_THREAD_STACK: u32 = 0x10_0000;
+const DEFAULT_THREAD_STACK: u32 = static_data::DEFAULT_STACK_SIZE;
 /// The default heap starts on this boundary after the modules' data, as Cemu's
 /// `RPLLoader_GetDataAllocatorAddr` rounds it.
 const HEAP_ALIGN: u32 = 0x1000;
@@ -127,7 +126,7 @@ fn preinit_return(ctx: &mut HleContext<'_>) -> Result<(), crate::hle::HleError> 
 pub const EXPORTS: &[HleExport] = &[MAIN_THREAD_RETURN, CALLBACK_RETURN, PREINIT_RETURN];
 
 /// Stack used by guest callbacks.
-const CALLBACK_STACK_SIZE: u32 = 0x1_0000;
+const CALLBACK_STACK_SIZE: u32 = static_data::CALLBACK_STACK_SIZE;
 
 impl CafeOs {
     /// Loads the main executable and prepares the process.
@@ -275,14 +274,19 @@ impl CafeOs {
         memory: &mut Memory,
         main_stack_size: u32,
     ) -> Result<u32, BootError> {
-        let main_stack = self.registry.allocate_data(main_stack_size, 0x40);
+        // A main stack larger than the default one cannot fit its slot.
+        let main_stack = if main_stack_size <= static_data::DEFAULT_STACK_SIZE {
+            static_data::default_stack(1) + static_data::DEFAULT_STACK_SIZE - main_stack_size
+        } else {
+            self.registry.allocate_data(main_stack_size, 0x40)
+        };
         let main_stack_top = main_stack + main_stack_size;
-        let main = self.registry.allocate_data(OS_THREAD_SIZE, 8);
+        let main = static_data::default_thread(1);
         memory.write_u32(main + thread_offset::STACK_BASE, main_stack_top)?;
         memory.write_u32(main + thread_offset::STACK_END, main_stack_top - main_stack_size)?;
         self.coreinit.main_thread = main;
         self.coreinit.threads.adopt_running(main, MAIN_THREAD_PRIORITY);
-        let main_name = self.default_thread_name(memory, 1)?;
+        let main_name = Self::default_thread_name(memory, 1)?;
         if let Some(record) = self.coreinit.threads.threads.get_mut(&main) {
             record.name = main_name;
             sync_guest(memory, main, record)?;
@@ -290,19 +294,19 @@ impl CafeOs {
 
         let mut defaults = [0; 3];
         for core in [0, 2] {
-            let thread = self.registry.allocate_data(OS_THREAD_SIZE, 8);
-            let stack = self.registry.allocate_data(DEFAULT_THREAD_STACK, 0x40);
+            let thread = static_data::default_thread(core);
+            let stack = static_data::default_stack(core);
             memory.write_u32(thread + thread_offset::STACK_BASE, stack + DEFAULT_THREAD_STACK)?;
             memory.write_u32(thread + thread_offset::STACK_END, stack)?;
             let mut record = ThreadRecord::new(wiiu_cpu::CpuState::new(core), MAIN_THREAD_PRIORITY);
             record.state = ThreadState::Moribund;
             record.suspend_count = 0;
-            record.name = self.default_thread_name(memory, core)?;
+            record.name = Self::default_thread_name(memory, core)?;
             sync_guest(memory, thread, &record)?;
             self.coreinit.threads.threads.insert(thread, record);
             defaults[core as usize] = thread;
         }
-        let callback_stack = self.registry.allocate_data(CALLBACK_STACK_SIZE, 0x40);
+        let callback_stack = static_data::CALLBACK_STACK;
         self.callbacks.stack_top = callback_stack + CALLBACK_STACK_SIZE;
         defaults[1] = main;
         self.coreinit.default_threads = defaults;
@@ -311,9 +315,9 @@ impl CafeOs {
 
     /// Guest copy of a default thread's name. Titles read it unchecked
     /// (Xenoblade Chronicles X copies the name of `OSGetDefaultThread(0)`).
-    fn default_thread_name(&mut self, memory: &mut Memory, core: u32) -> Result<u32, BootError> {
-        let name = format!("{{SYS Thread Default {core}}} ");
-        let address = self.registry.allocate_data(name.len() as u32, 4);
+    fn default_thread_name(memory: &mut Memory, core: u32) -> Result<u32, BootError> {
+        let name = format!("Default Core {core}\0");
+        let address = static_data::default_thread_name(core);
         memory.write_bytes(address, name.as_bytes())?;
         Ok(address)
     }

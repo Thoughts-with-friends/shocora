@@ -42,6 +42,7 @@ pub mod printf;
 pub mod report;
 pub mod settings;
 pub mod shared_data;
+pub mod static_data;
 pub mod system;
 pub mod system_info;
 pub mod thread;
