@@ -407,6 +407,15 @@ impl CommandProcessor {
                     end_occlusion_query(ctx.memory, *query)?;
                 }
             }
+            opcode::HLE_BOTTOM_OF_PIPE_CB => {
+                if let [address, low, high, ..] = body {
+                    let address = translate(*address & !3)?;
+                    ctx.memory.write_u32(address, *low)?;
+                    ctx.memory.write_u32(address + 4, *high)?;
+                }
+            }
+            // Cemu's renderers read only states 5 and 8, which no tested title sets.
+            opcode::HLE_SPECIAL_STATE => {}
             opcode::SET_CONFIG_REG => {
                 self.set_shadowed_registers(base::CONFIG, body, ctx.memory)?;
             }

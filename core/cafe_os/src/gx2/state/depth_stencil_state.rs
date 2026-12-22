@@ -389,7 +389,12 @@ pub(super) fn gx2_set_line_width(_ctx: &mut HleContext<'_>, _width: f32) {}
 
 #[hle_export(lib = "gx2", name = "GX2SetSpecialState")]
 pub(super) fn gx2_set_special_state(ctx: &mut HleContext<'_>, state: u32, enable: u32) {
+    // 1 is FAST_CLEAR_HIZ, which Cemu leaves out.
+    if state == 1 {
+        return;
+    }
     if state != 0 {
+        ctx.os.gx2.emit(wiiu_gpu::command::opcode::HLE_SPECIAL_STATE, &[state, enable]);
         return;
     }
     if enable != 0 {
@@ -418,4 +423,8 @@ pub(crate) fn set_default_state(gx2: &mut Gx2State, sdk: u32) {
     gx2.set_context(reg::CB_COLOR_CONTROL, &[color_control(0xCC, 0, 0, 1)]);
     set_clip_control(gx2, 1, 1, 0);
     gx2.set_context(reg::DB_DEPTH_CLEAR, &[1.0_f32.to_bits()]);
+    // Cemu resets the HLE special states 0..=9.
+    for state in 0..=9 {
+        gx2.emit(wiiu_gpu::command::opcode::HLE_SPECIAL_STATE, &[state, 0]);
+    }
 }

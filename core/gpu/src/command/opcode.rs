@@ -87,6 +87,11 @@ pub const HLE_COPY_SURFACE: u8 = 0xE4;
 /// `[slot (0..=7 color, 8 depth), surface]`: the bound render target.
 pub const HLE_SET_TARGET: u8 = 0xE5;
 
+/// `[physical address, low, high]`: a bottom-of-pipe user timestamp, written low word first
+/// (Cemu's `IT_HLE_BOTTOM_OF_PIPE_CB`).
+pub const HLE_BOTTOM_OF_PIPE_CB: u8 = 0xF2;
+/// `[state id, value]`: a legacy `GX2SetSpecialState` (Cemu's `IT_HLE_SPECIAL_STATE`).
+pub const HLE_SPECIAL_STATE: u8 = 0xF9;
 /// `[GX2Query address]`: an occlusion query starts (Cemu's `IT_HLE_BEGIN_OCCLUSION_QUERY`).
 pub const HLE_BEGIN_OCCLUSION_QUERY: u8 = 0xFA;
 /// `[GX2Query address]`: an occlusion query ends; the result is written to the query.
@@ -129,6 +134,8 @@ mod tests {
             HLE_CONTEXT_STATE,
             HLE_COPY_SURFACE,
             HLE_SET_TARGET,
+            HLE_BOTTOM_OF_PIPE_CB,
+            HLE_SPECIAL_STATE,
             HLE_BEGIN_OCCLUSION_QUERY,
             HLE_END_OCCLUSION_QUERY,
         ];

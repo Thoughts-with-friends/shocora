@@ -373,6 +373,11 @@ fn gx2_wait_time_stamp(ctx: &mut HleContext<'_>, time_stamp: u64) -> Result<bool
     Ok(true)
 }
 
+/// `GX2PipeEventType`.
+const PIPE_TOP: u32 = 0;
+const PIPE_BOTTOM: u32 = 1;
+const PIPE_BOTTOM_AFTER_FLUSH: u32 = 2;
+
 /// Value written when the command reaches the pipe; flushed immediately, so
 /// polling guests make progress. The GPU writes it after the commands before it, which a
 /// title may be waiting for.
@@ -387,7 +392,29 @@ fn gx2_submit_user_time_stamp(
     // MEM_WRITE stores the low dword first; titles compare the words in that order.
     let (low, high) = (value as u32, (value >> 32) as u32);
     if let Some(at) = wiiu_mem_addr::effective_to_physical(out) {
-        ctx.os.gx2.emit(opcode::MEM_WRITE, &[at, 0, low, high]);
+        // Cemu's packets per pipe event: the timestamp write, then for an interrupt the
+        // marker register write (0x304A top, 0x304B bottom after flush) and, at the bottom,
+        // its bottom-of-pipe packet instead of the plain write.
+        let write = [at | 2, 0, low, high];
+        let interrupt = interrupt != 0;
+        match kind {
+            PIPE_TOP | PIPE_BOTTOM_AFTER_FLUSH => {
+                ctx.os.gx2.emit(opcode::MEM_WRITE, &write);
+                if interrupt {
+                    let marker = if kind == PIPE_TOP { 0x304A } else { 0x304B };
+                    ctx.os.gx2.push_raw(marker);
+                    ctx.os.gx2.push_raw(0x4000_0000);
+                    if kind == PIPE_BOTTOM_AFTER_FLUSH {
+                        ctx.os.gx2.emit(opcode::HLE_BOTTOM_OF_PIPE_CB, &[at, low, high]);
+                    }
+                }
+            }
+            PIPE_BOTTOM if interrupt => {
+                ctx.os.gx2.emit(opcode::HLE_BOTTOM_OF_PIPE_CB, &[at, low, high]);
+            }
+            PIPE_BOTTOM => ctx.os.gx2.emit(opcode::MEM_WRITE, &write),
+            _ => log::warn!("GX2SubmitUserTimeStamp: unknown pipe event {kind}"),
+        }
         flush(ctx)?;
     } else {
         flush(ctx)?;

@@ -113,7 +113,12 @@ pub struct SinkEmitter<'a> {
 impl Emit for SinkEmitter<'_> {
     fn emit(&mut self, opcode: u8, body: &[u32]) {
         let words = self.sink.words(self.thread);
-        words.push(type3_header(opcode, body.len().max(1)));
+        // Cemu sets bit 0 of its draw headers.
+        let draw = matches!(
+            opcode,
+            opcode::DRAW_INDEX_AUTO | opcode::DRAW_INDEX_2 | opcode::DRAW_INDEX_IMMD
+        );
+        words.push(type3_header(opcode, body.len().max(1)) | u32::from(draw));
         if body.is_empty() {
             words.push(0);
         } else {
