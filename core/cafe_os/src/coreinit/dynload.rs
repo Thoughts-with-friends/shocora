@@ -20,8 +20,15 @@
 use wiiu_hle_macros::hle_export;
 use wiiu_memory::GuestPtr;
 
-use crate::hle::{HleContext, HleError};
+use crate::{
+    hle::{HleContext, HleError},
+    process::INTERNAL_LIBRARY,
+};
 
+/// With a notify callback registered, Cemu's `OSDynLoad_AcquireInternal` allocates the
+/// callback's `OSDynLoad_NotifyData` through the title's allocator, finds no RPL module for an
+/// HLE library and stops there, keeping the block. Core does the same allocation, so the
+/// title's heap stays as in Cemu.
 #[hle_export(lib = "coreinit", name = "OSDynLoad_Acquire")]
 fn os_dyn_load_acquire(
     ctx: &mut HleContext<'_>,
@@ -33,6 +40,39 @@ fn os_dyn_load_acquire(
     if !out.is_null() {
         out.write(ctx.memory, handle)?;
     }
+    let alloc = ctx.os.coreinit.dynload_allocator.0;
+    if alloc != 0 && !ctx.os.coreinit.dynload_notify.is_empty() {
+        let stub =
+            ctx.os.registry.function_stub(INTERNAL_LIBRARY, DYN_LOAD_NOTIFY_ALLOC_RETURN.name);
+        ctx.os.registry.commit(ctx.memory)?;
+        let thread = ctx.os.coreinit.threads.current;
+        let sp = ctx.cpu.gpr[1];
+        ctx.os.coreinit.dynload_pending.insert(thread, (ctx.cpu.lr, sp));
+        // A frame for the pointer the allocator writes back.
+        let frame = sp.wrapping_sub(0x20);
+        ctx.memory.write_u32(frame, sp)?;
+        ctx.cpu.gpr[1] = frame;
+        ctx.cpu.gpr[4] = 4;
+        ctx.cpu.gpr[5] = frame + 0x10;
+        ctx.cpu.lr = stub;
+        ctx.cpu.pc = alloc;
+        return Ok(NOTIFY_DATA_SIZE.cast_signed());
+    }
+    Ok(0)
+}
+
+/// The title's allocator returned to `OSDynLoad_Acquire`: back to its caller with success.
+#[hle_export(lib = "shocora", name = "__shocora_DynLoadNotifyAllocReturn")]
+fn dyn_load_notify_alloc_return(ctx: &mut HleContext<'_>) -> Result<i32, HleError> {
+    let thread = ctx.os.coreinit.threads.current;
+    let (lr, sp) = ctx
+        .os
+        .coreinit
+        .dynload_pending
+        .remove(&thread)
+        .ok_or_else(|| HleError::Fatal("OSDynLoad allocator returned with no caller".into()))?;
+    ctx.cpu.gpr[1] = sp;
+    ctx.cpu.lr = lr;
     Ok(0)
 }
 

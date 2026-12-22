@@ -78,9 +78,14 @@ pub struct CoreinitState {
     #[serde(default)]
     pub dynload_tls_allocator: (u32, u32),
     /// `(function, context)` pairs of `OSDynLoad_AddNotifyCallback`. No module is loaded
-    /// later (every system library is HLE), so they are kept but never called.
+    /// later (every system library is HLE), so they are never called; see
+    /// `OSDynLoad_Acquire` for the one allocation they cause.
     #[serde(default)]
     pub dynload_notify: Vec<(u32, u32)>,
+    /// `(caller lr, caller sp)` of an `OSDynLoad_Acquire` waiting for the title's allocator,
+    /// by thread.
+    #[serde(default)]
+    pub dynload_pending: std::collections::HashMap<u32, (u32, u32)>,
     pub locked_cache: lc::LockedCache,
     pub shared_data: shared_data::SharedData,
     pub mp: mp::MpState,
@@ -249,6 +254,7 @@ pub const EXPORTS: &[HleExport] = &[
     core::OS_IS_DEBUGGER_INITIALIZED,
     core::NOP,
     dynload::OS_DYN_LOAD_ACQUIRE,
+    dynload::DYN_LOAD_NOTIFY_ALLOC_RETURN,
     dynload::OS_DYN_LOAD_FIND_EXPORT,
     dynload::OS_DYN_LOAD_RELEASE,
     dynload::OS_DYN_LOAD_SET_ALLOCATOR,
