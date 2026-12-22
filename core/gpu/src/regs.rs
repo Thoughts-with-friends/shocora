@@ -66,6 +66,7 @@ pub mod context {
     pub const SPI_VS_OUT_ID_0: u32 = 0xA185;
     pub const SPI_PS_INPUT_CNTL_0: u32 = 0xA191;
     pub const SPI_VS_OUT_CONFIG: u32 = 0xA1B1;
+    pub const SPI_THREAD_GROUPING: u32 = 0xA1B2;
     pub const SPI_PS_IN_CONTROL_0: u32 = 0xA1B3;
     pub const SPI_INPUT_Z: u32 = 0xA1B6;
     pub const CB_BLEND0_CONTROL: u32 = 0xA1E0;

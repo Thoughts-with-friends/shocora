@@ -35,6 +35,10 @@ use crate::{
 /// Maximum nesting of `INDIRECT_BUFFER`.
 const MAX_INDIRECT_DEPTH: u32 = 4;
 
+/// Context registers the `INDEX_TYPE` / `NUM_INSTANCES` packets write.
+const VGT_DMA_INDEX_TYPE: u32 = 0xA29F;
+const VGT_DMA_NUM_INSTANCES: u32 = 0xA2A2;
+
 /// What the command processor needs besides its own state.
 pub struct CpContext<'a> {
     pub memory: &'a mut Memory,
@@ -395,17 +399,25 @@ impl CommandProcessor {
                     }
                 }
             }
+            // Kept in VGT_DMA_INDEX_TYPE / VGT_DMA_NUM_INSTANCES too, as Cemu's
+            // command processor does.
             opcode::INDEX_TYPE => {
                 self.index_type = body.first().copied().unwrap_or(index_type::U32_BE);
+                self.regs.set(VGT_DMA_INDEX_TYPE, self.index_type);
             }
-            opcode::NUM_INSTANCES => self.instances = body.first().copied().unwrap_or(1),
+            opcode::NUM_INSTANCES => {
+                self.instances = body.first().copied().filter(|&n| n != 0).unwrap_or(1);
+                self.regs.set(VGT_DMA_NUM_INSTANCES, self.instances);
+            }
             opcode::DRAW_INDEX_AUTO => {
                 if let [count, ..] = body {
+                    draw_log::draw(&self.regs, *count, true, 0);
                     self.draw(ctx, *count, None, false, None);
                 }
             }
             opcode::DRAW_INDEX_2 => {
                 if let [_max, address, _high, count, ..] = body {
+                    draw_log::draw(&self.regs, *count, false, *address);
                     let effective = translate(*address)?;
                     let width =
                         if matches!(self.index_type, index_type::U32_LE | index_type::U32_BE) {
@@ -420,6 +432,7 @@ impl CommandProcessor {
             }
             opcode::DRAW_INDEX_IMMD => {
                 if let [count, _initiator, indices @ ..] = body {
+                    draw_log::draw(&self.regs, *count, false, 0);
                     let bytes: Vec<u8> = indices.iter().flat_map(|w| w.to_be_bytes()).collect();
                     self.draw(ctx, *count, Some(&bytes), true, None);
                 }
@@ -459,6 +472,7 @@ impl CommandProcessor {
                 }
             }
             opcode::HLE_SWAP_SCAN_BUFFERS => {
+                draw_log::swap();
                 ctx.display.swap(ctx.latte);
                 ctx.interrupts.raise(Interrupt::GpuFlip);
             }
@@ -613,7 +627,7 @@ mod tests {
     #[test]
     fn clear_copy_and_swap_reach_the_renderer() {
         let mut memory = memory();
-        let surface = [0x5000_0000, 2, 1, 1, 2, 4, 0, 0x1A, 0, 0];
+        let surface = [0x1000_0000, 2, 1, 1, 2, 4, 0, 0x1A, 0, 0];
         let mut words = vec![
             type3_header(opcode::HLE_CLEAR, 1 + 2 * opcode::SURFACE_WORDS + 6),
             opcode::clear::COLOR,
@@ -649,5 +663,95 @@ mod tests {
         ));
         assert!(matches!(latte.commands[2], RenderCommand::Flip));
         assert!(interrupts.is_pending(Interrupt::GpuFlip));
+    }
+}
+
+/// `SHOCORA_DRAWLOG=<file>`: per draw, a hash of each register space, as the Cemu trace build's
+/// `CEMU_DRAWLOG` writes; `SHOCORA_DRAWDUMP=<n>` also dumps every non-zero register of draw
+/// `n`. "S" marks a swap.
+mod draw_log {
+    use std::io::Write as _;
+
+    use crate::regs::RegisterFile;
+
+    struct Log {
+        file: std::io::BufWriter<std::fs::File>,
+        index: u64,
+        dump: u64,
+        /// `SHOCORA_DRAWDUMPVS`: also dump each distinct context/resource state of
+        /// the draws whose `SQ_PGM_START_VS` is this.
+        dump_vs: u32,
+        dumped: std::collections::HashSet<u64>,
+    }
+
+    fn log() -> Option<&'static std::sync::Mutex<Log>> {
+        static LOG: std::sync::OnceLock<Option<std::sync::Mutex<Log>>> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let file = std::fs::File::create(std::env::var_os("SHOCORA_DRAWLOG")?).ok()?;
+            let dump = std::env::var("SHOCORA_DRAWDUMP").ok().and_then(|v| v.parse().ok());
+            Some(std::sync::Mutex::new(Log {
+                file: std::io::BufWriter::new(file),
+                index: 0,
+                dump: dump.unwrap_or(u64::MAX),
+                dump_vs: std::env::var("SHOCORA_DRAWDUMPVS")
+                    .ok()
+                    .and_then(|v| u32::from_str_radix(&v, 16).ok())
+                    .unwrap_or(0),
+                dumped: std::collections::HashSet::new(),
+            }))
+        })
+        .as_ref()
+    }
+
+    /// FNV-1a over the registers' little-endian bytes, as the Cemu side computes it.
+    fn hash(regs: &RegisterFile, range: std::ops::Range<u32>) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        for i in range {
+            for byte in regs.get(i).to_le_bytes() {
+                h = (h ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+        }
+        h
+    }
+
+    pub(super) fn draw(regs: &RegisterFile, count: u32, auto: bool, indices: u32) {
+        let Some(log) = log() else { return };
+        let Ok(mut log) = log.lock() else { return };
+        let line = format!(
+            "D {} {count} {} {indices:08x} cfg {:08x} ctx {:08x} alu {:08x} res {:08x} smp {:08x} loop {:08x} vs {:08x} ps {:08x}\n",
+            log.index,
+            u32::from(auto),
+            hash(regs, 0x2000..0x3000),
+            hash(regs, 0xA000..0xB000),
+            hash(regs, 0xC000..0xE000),
+            hash(regs, 0xE000..0xF000),
+            hash(regs, 0xF000..0xF880),
+            hash(regs, 0xF880..0x1_0000),
+            regs.get(0xA216),
+            regs.get(0xA210),
+        );
+        let _ = log.file.write_all(line.as_bytes());
+        let state =
+            (u64::from(hash(regs, 0xA000..0xB000)) << 32) | u64::from(hash(regs, 0xE000..0xF000));
+        let dump_vs = log.dump_vs != 0
+            && regs.get(0xA216) == log.dump_vs
+            && log.dumped.len() < 256
+            && log.dumped.insert(state);
+        if log.index == log.dump || dump_vs {
+            for i in 0..0x1_0000 {
+                let value = regs.get(i);
+                if value != 0 {
+                    let _ = writeln!(log.file, "R {i:04x} {value:08x}");
+                }
+            }
+        }
+        log.index += 1;
+    }
+
+    pub(super) fn swap() {
+        if let Some(Ok(mut log)) = log().map(std::sync::Mutex::lock) {
+            let _ = log.file.write_all(b"S\n");
+            let _ = log.file.flush();
+        }
     }
 }

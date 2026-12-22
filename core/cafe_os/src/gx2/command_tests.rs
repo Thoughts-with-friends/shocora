@@ -25,7 +25,7 @@ fn display_lists_record_into_guest_memory() {
     env.call("gx2", "GX2BeginDisplayListEx", &[list, 0x100, 0]);
     env.call("gx2", "GX2SetPrimitiveRestartIndex", &[7]);
     let size = env.call("gx2", "GX2EndDisplayList", &[list]);
-    assert_eq!(size, 12);
+    assert_eq!(size, 32);
     assert_eq!(env.memory.read_u32(list + 8).unwrap(), 7);
     env.call("gx2", "GX2CallDisplayList", &[list, size]);
     env.call("gx2", "GX2DrawDone", &[]);

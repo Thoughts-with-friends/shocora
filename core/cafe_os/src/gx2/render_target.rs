@@ -200,7 +200,7 @@ fn gx2_set_depth_buffer(ctx: &mut HleContext<'_>, buffer: u32) -> Result<(), Hle
     let format_code = match surface.format {
         0x0005 => 1, // D16_UNORM
         0x0011 => 3, // D24_S8_UNORM
-        0x0806 => 6, // D32_FLOAT
+        0x080E => 6, // D32_FLOAT
         0x081C => 7, // D32_S8_FLOAT
         0x0811 => 5, // D24_S8_FLOAT
         other => {

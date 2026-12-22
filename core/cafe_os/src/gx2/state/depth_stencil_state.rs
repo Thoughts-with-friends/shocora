@@ -399,8 +399,8 @@ pub(super) fn gx2_set_special_state(ctx: &mut HleContext<'_>, state: u32, enable
 }
 
 /// What `GX2SetDefaultState` programs.
-pub(crate) fn set_default_state(gx2: &mut Gx2State) {
-    super::super::draw::set_shader_mode(gx2, 0);
+pub(crate) fn set_default_state(gx2: &mut Gx2State, sdk: u32) {
+    super::super::draw::set_shader_mode(gx2, 0, sdk, super::super::draw::ShaderResources::DEFAULT);
     gx2.set_context(reg::PA_CL_VTE_CNTL, &[VTE_DEFAULT]);
     gx2.set_context(reg::DB_DEPTH_CONTROL, &[depth_stencil(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]);
     set_alpha_test_words(gx2, alpha_test(0, 1, 0.0));

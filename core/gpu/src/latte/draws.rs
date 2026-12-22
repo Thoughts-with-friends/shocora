@@ -176,7 +176,7 @@ impl Latte {
 
         // Uniforms: registers or blocks.
         let mut params = [0_u32; PARAMS_SIZE / 4];
-        let uniform_blocks = regs.get(config::SQ_CONFIG) & (1 << 8) == 0;
+        let uniform_blocks = regs.get(config::SQ_CONFIG) & (1 << 2) == 0;
         if uniform_blocks {
             // Hashing and copying every bound block on every draw was most of the cost of a
             // draw; blocks the shaders never read stay at offset 0.

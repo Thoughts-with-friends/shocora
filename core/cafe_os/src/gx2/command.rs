@@ -441,16 +441,23 @@ fn gx2_begin_display_list_ex(ctx: &mut HleContext<'_>, address: u32, size: u32, 
     ctx.os.gx2.begin_display_list(address, size);
 }
 
+/// A type-2 packet: one word the command processor skips.
+const TYPE2_FILLER: u32 = 0x8000_0000;
+
 /// Copies the recorded words into the guest buffer and returns their size.
 #[hle_export(lib = "gx2", name = "GX2EndDisplayList")]
 pub(super) fn gx2_end_display_list(
     ctx: &mut HleContext<'_>,
     _address: u32,
 ) -> Result<u32, HleError> {
-    let Some(list) = ctx.os.gx2.end_display_list() else {
+    let Some(mut list) = ctx.os.gx2.end_display_list() else {
         log::warn!("GX2EndDisplayList without a matching begin");
         return Ok(0);
     };
+    // Padded to 32 bytes with type-2 fillers, as Cemu's `GX2Command_PadCurrentBuffer`.
+    while list.words.len() % 8 != 0 {
+        list.words.push(TYPE2_FILLER);
+    }
     let bytes = 4 * list.words.len() as u32;
     if bytes > list.capacity {
         log::warn!("display list overflow: {bytes:#x} bytes in a {:#x}-byte buffer", list.capacity);

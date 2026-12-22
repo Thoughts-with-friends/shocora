@@ -308,8 +308,12 @@ mod pixel_shader {
     pub const R_BUFFER: u32 = 0xD8;
 }
 
+/// `GX2_SHADER_MODE::UNIFORM_REGISTER`.
+const SHADER_MODE_UNIFORM_REGISTER: u32 = 0;
 /// `GX2_SHADER_MODE::GEOMETRY_SHADER`.
 const SHADER_MODE_GEOMETRY: u32 = 2;
+/// `GX2_SHADER_MODE::COMPUTE_SHADER`.
+const SHADER_MODE_COMPUTE: u32 = 3;
 /// Value the GX2 library leaves in the two "ring item size" words.
 const PROGRAM_RING_SIZE: u32 = 0x10_0000;
 const FETCH_RING_SIZE: u32 = 0x1_0000;
@@ -365,9 +369,8 @@ fn gx2_set_vertex_shader(ctx: &mut HleContext<'_>, shader: u32) -> Result<(), Hl
         let ids = (0..id_count)
             .map(|i| ctx.memory.read_u32(shader + f::OUT_IDS + 4 * i))
             .collect::<Result<Vec<_>, _>>()?;
-        if !ids.is_empty() {
-            ctx.os.gx2.set_context(reg::SPI_VS_OUT_ID_0, &ids);
-        }
+        // Written even when empty, as Cemu does.
+        ctx.os.gx2.set_context(reg::SPI_VS_OUT_ID_0, &ids);
         if ctx.memory.read_u32(shader + f::USES_STREAM_OUT)? != 0 {
             for buffer in 0..STREAM_OUT_BUFFERS {
                 let stride = ctx.memory.read_u32(shader + f::STREAM_OUT_STRIDES + 4 * buffer)?;

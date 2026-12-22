@@ -54,7 +54,8 @@ pub(super) fn gx2_patch_display_list(
 
 #[hle_export(lib = "gx2", name = "GX2SetDefaultState")]
 pub(super) fn gx2_set_default_state(ctx: &mut HleContext<'_>) {
-    super::super::state::set_default_state(&mut ctx.os.gx2);
+    let sdk = ctx.os.sdk_version;
+    super::super::state::set_default_state(&mut ctx.os.gx2, sdk);
 }
 
 /// A context starts from the default state; the GPU keeps its copy of the registers
@@ -65,7 +66,8 @@ pub(super) fn gx2_setup_context_state_ex(
     state: u32,
     _profiling: u32,
 ) -> Result<(), HleError> {
-    super::super::state::set_default_state(&mut ctx.os.gx2);
+    let sdk = ctx.os.sdk_version;
+    super::super::state::set_default_state(&mut ctx.os.gx2, sdk);
     ctx.os.gx2.emit(opcode::HLE_CONTEXT_STATE, &[0, state]);
     let list = [type3_header(opcode::HLE_CONTEXT_STATE, 2), 1, state];
     for (i, word) in list.iter().enumerate() {

@@ -45,9 +45,8 @@ pub(super) fn gx2_set_pixel_shader(ctx: &mut HleContext<'_>, shader: u32) -> Res
         &[physical(address) >> 8, size >> 3, PROGRAM_RING_SIZE, PROGRAM_RING_SIZE, resources],
     );
     gx2.set_context(reg::SPI_PS_IN_CONTROL_0, &in_control);
-    if !inputs.is_empty() {
-        gx2.set_context(reg::SPI_PS_INPUT_CNTL_0, &inputs);
-    }
+    // Written even when empty, as Cemu does.
+    gx2.set_context(reg::SPI_PS_INPUT_CNTL_0, &inputs);
     gx2.set_context(reg::CB_SHADER_MASK, &[mask]);
     gx2.set_context(reg::CB_SHADER_CONTROL, &[control]);
     gx2.set_context(reg::DB_SHADER_CONTROL, &[db_control]);
@@ -67,32 +66,86 @@ pub(super) fn gx2_set_geometry_shader(
     Ok(())
 }
 
-/// `VGT_GS_MODE` follows the shader mode unless geometry shaders set it themselves.
-pub(crate) fn set_shader_mode(gx2: &mut Gx2State, mode: u32) {
-    if mode != SHADER_MODE_GEOMETRY {
-        gx2.set_context(reg::VGT_GS_MODE, &[0]);
+/// Per-stage GPR and stack shares of a shader mode (`GX2SetShaderModeEx`).
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderResources {
+    pub vs_gprs: u32,
+    pub vs_stack: u32,
+    pub gs_gprs: u32,
+    pub gs_stack: u32,
+    pub ps_gprs: u32,
+    pub ps_stack: u32,
+}
+
+impl ShaderResources {
+    /// What `GX2SetDefaultState` and `GX2SetShaderMode` use.
+    pub(crate) const DEFAULT: Self =
+        Self { vs_gprs: 48, vs_stack: 64, gs_gprs: 0, gs_stack: 0, ps_gprs: 200, ps_stack: 192 };
+}
+
+/// SDK version from which non-compute modes also set `SPI_THREAD_GROUPING`.
+const THREAD_GROUPING_SDK: u32 = 21104;
+
+/// Cemu's `GX2SetShaderModeEx`: `VGT_GS_MODE` (unless geometry shaders set it
+/// themselves), then the `SQ_CONFIG` block with the stage priorities and shares.
+pub(crate) fn set_shader_mode(gx2: &mut Gx2State, mode: u32, sdk: u32, r: ShaderResources) {
+    if mode > SHADER_MODE_COMPUTE {
+        return;
     }
-    // DX9_CONSTS: uniforms come from registers instead of blocks.
-    gx2.set_config(config::SQ_CONFIG, &[u32::from(mode == 0) << 8]);
+    let geometry = mode == SHADER_MODE_GEOMETRY;
+    let compute = mode == SHADER_MODE_COMPUTE;
+    if !geometry {
+        // Compute: SCENARIO_G, COMPUTE_MODE on, PARTIAL_THD_AT_EOI.
+        let gs_mode = if compute { 3 | (3 << 14) | (1 << 17) } else { 0 };
+        gx2.set_context(reg::VGT_GS_MODE, &[gs_mode]);
+    }
+    // DX9_CONSTS (bit 2): uniforms come from registers instead of blocks;
+    // ALU_INST_PREFER_VECTOR (bit 3); then the PS/VS/GS/ES priorities.
+    let priorities: u32 = if compute { 0xE4 } else { 0x1B };
+    let sq_config =
+        (u32::from(mode == SHADER_MODE_UNIFORM_REGISTER) << 2) | (1 << 3) | (priorities << 24);
+    let (gpr1, gpr2, threads, stack1, stack2) = if compute {
+        (0, 0xF8 << 8, 0xBD01_0101, 0, 0x100 << 16)
+    } else if geometry {
+        (
+            r.ps_gprs | (0x40 << 8),
+            r.gs_gprs | (r.vs_gprs << 8),
+            0x1C08_207C,
+            r.ps_stack,
+            r.gs_stack | (r.vs_stack << 16),
+        )
+    } else {
+        (r.ps_gprs | (r.vs_gprs << 8), 0, 0x0404_3088, r.ps_stack | (r.vs_stack << 16), 0)
+    };
+    gx2.set_config(
+        config::SQ_CONFIG,
+        &[sq_config, gpr1 | 0x4000_0000, gpr2, threads, stack1, stack2],
+    );
+    if !compute && sdk >= THREAD_GROUPING_SDK {
+        gx2.emit(opcode::SET_ALL_CONTEXTS, &[reg::SPI_THREAD_GROUPING - base::CONTEXT, 1]);
+    }
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetShaderModeEx")]
 pub(super) fn gx2_set_shader_mode_ex(
     ctx: &mut HleContext<'_>,
     mode: u32,
-    _vs_gprs: u32,
-    _vs_stack: u32,
-    _gs_gprs: u32,
-    _gs_stack: u32,
-    _ps_gprs: u32,
-    _ps_stack: u32,
+    vs_gprs: u32,
+    vs_stack: u32,
+    gs_gprs: u32,
+    gs_stack: u32,
+    ps_gprs: u32,
+    ps_stack: u32,
 ) {
-    set_shader_mode(&mut ctx.os.gx2, mode);
+    let resources = ShaderResources { vs_gprs, vs_stack, gs_gprs, gs_stack, ps_gprs, ps_stack };
+    let sdk = ctx.os.sdk_version;
+    set_shader_mode(&mut ctx.os.gx2, mode, sdk, resources);
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetShaderMode")]
 pub(super) fn gx2_set_shader_mode(ctx: &mut HleContext<'_>, mode: u32) {
-    set_shader_mode(&mut ctx.os.gx2, mode);
+    let sdk = ctx.os.sdk_version;
+    set_shader_mode(&mut ctx.os.gx2, mode, sdk, ShaderResources::DEFAULT);
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetStreamOutBuffer")]
