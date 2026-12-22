@@ -40,10 +40,47 @@ const fn tv_size(mode: u32) -> (u32, u32) {
     }
 }
 
+/// Bytes of the command buffer pool `GX2Init` takes from the default heap when the attribute
+/// list names no pool of its own (Cemu's `GX2Init_commandBufferPool`).
+const COMMAND_POOL_SIZE: u32 = 0x40_0000;
+
 #[hle_export(lib = "gx2", name = "GX2Init")]
-fn gx2_init(ctx: &mut HleContext<'_>, _attributes: GuestPtr<u32>) {
+fn gx2_init(ctx: &mut HleContext<'_>, attributes: GuestPtr<u32>) -> Result<(), HleError> {
+    if ctx.os.gx2.initialized {
+        return Ok(());
+    }
+    // Attribute stream: id, value pairs ending with id 0. Ids 1 and 2 give the command pool's
+    // base and size; 7, 8, 9 and 11 carry a value core does not use.
+    let (mut pool_base, mut pool_size) = (0, 0);
+    if !attributes.is_null() {
+        let mut cursor = attributes.address();
+        loop {
+            let id = ctx.memory.read_u32(cursor)?;
+            cursor = cursor.wrapping_add(4);
+            match id {
+                0 => break,
+                1 | 2 | 7 | 8 | 9 | 11 => {
+                    let value = ctx.memory.read_u32(cursor)?;
+                    cursor = cursor.wrapping_add(4);
+                    match id {
+                        1 => pool_base = value,
+                        2 => pool_size = value,
+                        _ => {}
+                    }
+                }
+                _ => log::warn!("GX2Init: unsupported init arg {id}"),
+            }
+        }
+    }
+    if pool_base == 0 {
+        let size = if pool_size == 0 { COMMAND_POOL_SIZE } else { pool_size };
+        if crate::coreinit::mem::exp_api::default_heap_alloc(ctx, size, 0x100) == 0 {
+            log::warn!("GX2Init: failed to allocate the command buffer pool");
+        }
+    }
     ctx.os.gx2.initialized = true;
     ctx.os.gx2.main_core = ctx.cpu.core_id();
+    Ok(())
 }
 
 #[hle_export(lib = "gx2", name = "GX2Shutdown")]
@@ -135,8 +172,8 @@ fn gx2_calc_drc_size(
 
 #[hle_export(lib = "gx2", name = "GX2GetSystemTVScanMode")]
 fn gx2_get_system_tv_scan_mode(_ctx: &mut HleContext<'_>) -> u32 {
-    // GX2_TV_SCAN_MODE_720P
-    3
+    // GX2_TV_SCAN_MODE_1080P, as Cemu reports.
+    7
 }
 
 #[hle_export(lib = "gx2", name = "GX2GetSystemTVAspectRatio")]
