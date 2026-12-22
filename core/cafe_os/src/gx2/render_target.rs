@@ -168,26 +168,41 @@ fn gx2_set_color_buffer(
     let view = ctx.memory.read_u32(buffer + field::CB_REG_VIEW)?;
     let info = ctx.memory.read_u32(buffer + field::CB_REG_INFO)?;
     let target = target & 7;
-    set_context_regs(ctx, reg::CB_COLOR0_BASE + target, &[view_base(&surface, view_mip)]);
+    let base = view_base(&surface, view_mip);
+    set_context_regs(ctx, reg::CB_COLOR0_BASE + target, &[base]);
     set_context_regs(ctx, reg::CB_COLOR0_SIZE + target, &[size]);
     set_context_regs(ctx, reg::CB_COLOR0_VIEW + target, &[view]);
     set_context_regs(ctx, reg::CB_COLOR0_INFO + target, &[info]);
-    announce_target(ctx, target, &surface, view_mip, buffer)
+    file_target(ctx, target, [base, size, view, info], &surface, view_mip, buffer)
 }
 
-/// Tells the GPU layer which surface a target slot views: register values
-/// alone do not carry the real width.
-fn announce_target(
+/// Tells the GPU which surface a target slot views: register values alone do not
+/// carry the real width.
+///
+/// The command buffer gets a packet of its own. A display list gets nothing: its size
+/// goes back to the title, which lays out its heap with it, so it must hold only what
+/// Cemu's holds (the register writes). The surface is filed with the GPU under those
+/// registers instead, for the draws of the list to find.
+fn file_target(
     ctx: &HleContext<'_>,
     slot: u32,
+    regs: [u32; 4],
     surface: &Gx2Surface,
     view_mip: u32,
     buffer: u32,
 ) -> Result<(), HleError> {
     let slice = ctx.memory.read_u32(buffer + field::VIEW_FIRST_SLICE)?;
-    let mut body = vec![slot];
-    body.extend(super::display::descriptor(surface, view_mip, slice));
-    ctx.os.gx2.emit(opcode::HLE_SET_TARGET, &body);
+    let words = super::display::descriptor(surface, view_mip, slice);
+    if let Some(end) = ctx.os.gx2.display_list_cursor() {
+        if let Some(words) = wiiu_gpu::latte::SurfaceWords::parse(&words) {
+            #[allow(clippy::cast_possible_truncation)]
+            ctx.gpu.target_table().insert(slot as u8, regs, end, words);
+        }
+    } else {
+        let mut body = vec![slot];
+        body.extend(words);
+        ctx.os.gx2.emit(opcode::HLE_SET_TARGET, &body);
+    }
     Ok(())
 }
 
@@ -216,7 +231,7 @@ fn gx2_set_depth_buffer(ctx: &mut HleContext<'_>, buffer: u32) -> Result<(), Hle
     set_context_regs(ctx, reg::DB_DEPTH_BASE, &[0, depth_info, htile_base]);
     set_context_regs(ctx, reg::DB_DEPTH_VIEW, &[view]);
     let view_mip = ctx.memory.read_u32(buffer + field::VIEW_MIP)?;
-    announce_target(ctx, 8, &surface, view_mip, buffer)
+    file_target(ctx, 8, [size, view, depth_info, htile_base], &surface, view_mip, buffer)
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetClearDepthStencil")]

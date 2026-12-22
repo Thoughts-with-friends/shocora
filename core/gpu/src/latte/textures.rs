@@ -208,6 +208,8 @@ impl Default for Latte {
             commands: Vec::new(),
             color_targets: [SurfaceWords::default(); 8],
             depth_target: SurfaceWords::default(),
+            targets: TargetTable::default(),
+            announced: [None; 9],
             frame: 0,
             arena_cursor: 0,
             arena_entries: HashMap::default(),

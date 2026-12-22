@@ -69,6 +69,7 @@ impl Latte {
     }
 
     pub fn draw(&mut self, memory: &Memory, regs: &mut RegisterFile, draw: &DrawRequest<'_>) {
+        self.resolve_targets(regs);
         if regs.get(reg::VGT_GS_MODE) & 3 != 0 {
             // Geometry shaders have no host equivalent yet.
             self.skipped_draws += 1;

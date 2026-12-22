@@ -97,12 +97,15 @@ struct Worker {
     submitted: u64,
     /// The submitted timestamp at each of the last swaps.
     frames: VecDeque<u64>,
+    /// The engine's render target table (see [`crate::latte::TargetTable`]).
+    targets: crate::latte::TargetTable,
 }
 
 impl Worker {
     fn spawn(engine: Engine) -> Self {
         let shared = Arc::new(Shared::default());
         let submitted = engine.timestamp;
+        let targets = engine.latte.targets.clone();
         *lock(&shared.retired) = submitted;
         shared.retired_now.store(submitted, Ordering::Release);
         let (jobs, receiver) = mpsc::channel();
@@ -112,7 +115,7 @@ impl Worker {
             .spawn(move || run(engine, &receiver, &thread_shared))
             .inspect_err(|error| log::error!("cannot start the GPU thread: {error}"))
             .ok();
-        Self { jobs: Some(jobs), thread, shared, submitted, frames: VecDeque::new() }
+        Self { jobs: Some(jobs), thread, shared, submitted, frames: VecDeque::new(), targets }
     }
 
     fn send(&self, job: Job) -> bool {
@@ -311,6 +314,14 @@ impl Gpu {
     #[inline]
     pub fn threaded() -> Self {
         Self { mode: Mode::Threaded(Worker::spawn(Engine::default())) }
+    }
+
+    /// Where GX2 files the full descriptors of the render targets it binds.
+    pub fn target_table(&self) -> crate::latte::TargetTable {
+        match &self.mode {
+            Mode::Inline(engine) => engine.latte.targets.clone(),
+            Mode::Threaded(worker) => worker.targets.clone(),
+        }
     }
 
     /// Whether command buffers run on a thread of their own.

@@ -35,7 +35,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{
     addrlib::{self, tile_mode},
-    command::opcode::SURFACE_WORDS,
+    command::opcode::{CLEAR_SURFACE_WORDS, SURFACE_WORDS},
     regs::{RegisterFile, base, config, context as reg, resource},
     render::{
         AddressMode, BindingKind, BlendState, BorderColor, BoundTexture, DepthClear, DrawCommand,
@@ -140,6 +140,38 @@ impl SurfaceWords {
             aa: w[8],
             level: w[9] >> 16,
             slice: w[9] & 0xFFFF,
+        })
+    }
+
+    /// The surface as the words of [`HLE_CLEAR`](crate::command::opcode::HLE_CLEAR).
+    pub const fn to_clear_words(&self) -> [u32; CLEAR_SURFACE_WORDS] {
+        [
+            self.address,
+            self.width,
+            self.height,
+            self.pitch,
+            (self.format & 0xFFFF) | ((self.tile_mode & 0xFF) << 16) | ((self.aa & 0xFF) << 24),
+            self.swizzle,
+            (self.level << 16) | (self.slice & 0xFFFF),
+            self.depth,
+        ]
+    }
+
+    /// Reads [`Self::to_clear_words`] back.
+    pub fn parse_clear(words: &[u32]) -> Option<Self> {
+        let w: &[u32; CLEAR_SURFACE_WORDS] = words.get(..CLEAR_SURFACE_WORDS)?.try_into().ok()?;
+        Some(Self {
+            address: w[0],
+            width: w[1],
+            height: w[2],
+            pitch: w[3],
+            format: w[4] & 0xFFFF,
+            tile_mode: (w[4] >> 16) & 0xFF,
+            aa: w[4] >> 24,
+            swizzle: w[5],
+            level: w[6] >> 16,
+            slice: w[6] & 0xFFFF,
+            depth: w[7],
         })
     }
 
@@ -348,6 +380,10 @@ pub struct Latte {
     /// Bound render targets as declared by GX2.
     pub color_targets: [SurfaceWords; 8],
     pub depth_target: SurfaceWords,
+    /// Full descriptors of the targets, by their registers (see [`TargetTable`]).
+    pub targets: TargetTable,
+    /// Registers of each target slot when its last packet set it (8: depth).
+    announced: [Option<TargetRegs>; 9],
     frame: u64,
     arena_cursor: u32,
     arena_entries: HashMap<u64, ArenaSlice>,
@@ -448,6 +484,7 @@ mod draw_state;
 mod draws;
 mod programs;
 mod targets;
+pub use targets::{TargetEntries, TargetRegs, TargetTable, color_target_regs, depth_target_regs};
 mod textures;
 #[allow(unused_imports)]
 pub(crate) use draw_state::*;

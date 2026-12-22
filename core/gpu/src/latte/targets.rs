@@ -397,3 +397,121 @@ impl Latte {
         signatures
     }
 }
+
+/// Registers of a render target slot: `CB_COLORn_BASE, SIZE, VIEW, INFO` for a colour
+/// target, `DB_DEPTH_SIZE, VIEW, INFO, HTILE_DATA_BASE` for the depth target.
+pub type TargetRegs = [u32; 4];
+
+/// What [`TargetTable`] holds.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+pub struct TargetEntries {
+    /// By the guest address right after the last register write of the binding call in
+    /// its display list: `(slot, surface)`, slot 8 being the depth target.
+    by_end: HashMap<u32, (u8, SurfaceWords)>,
+    /// By `(depth, registers)`, for lists the title copied elsewhere.
+    by_regs: HashMap<(bool, TargetRegs), SurfaceWords>,
+}
+
+/// Surfaces `GX2SetColorBuffer` and `GX2SetDepthBuffer` bound inside display lists.
+///
+/// Cemu's display lists hold only the register writes of those calls, and a list must
+/// have the same size here: the size goes back to the title, which lays out its heap with
+/// it. The register values do not carry everything the host needs (the real width, the
+/// swizzle, the mip), so the library files the full descriptor here, by where the writes
+/// sit in the list, and the command processor finds it again when it runs them.
+#[derive(Debug, Default, Clone)]
+pub struct TargetTable(Arc<std::sync::Mutex<TargetEntries>>);
+
+impl TargetTable {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TargetEntries> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Files `surface` as target `slot` (8: depth), bound by register writes `regs` that
+    /// end at guest address `end`.
+    pub fn insert(&self, slot: u8, regs: TargetRegs, end: u32, surface: SurfaceWords) {
+        let mut table = self.lock();
+        table.by_end.insert(end, (slot, surface));
+        table.by_regs.insert((slot == 8, regs), surface);
+    }
+
+    /// Whether nothing was filed: the command processor skips its look-ups then.
+    pub fn is_empty(&self) -> bool {
+        self.lock().by_end.is_empty()
+    }
+
+    /// The target bound by the register writes ending at `end`.
+    pub fn at(&self, end: u32) -> Option<(u8, SurfaceWords)> {
+        self.lock().by_end.get(&end).copied()
+    }
+
+    /// Every entry, for a saved state.
+    pub fn entries(&self) -> TargetEntries {
+        self.lock().clone()
+    }
+
+    /// Replaces the entries with saved ones.
+    pub fn restore(&self, entries: TargetEntries) {
+        *self.lock() = entries;
+    }
+}
+
+/// Registers of colour target `slot`.
+pub fn color_target_regs(regs: &RegisterFile, slot: u32) -> TargetRegs {
+    [reg::CB_COLOR0_BASE, reg::CB_COLOR0_SIZE, reg::CB_COLOR0_VIEW, reg::CB_COLOR0_INFO]
+        .map(|first| regs.get(first + slot))
+}
+
+/// Registers of the depth target.
+pub fn depth_target_regs(regs: &RegisterFile) -> TargetRegs {
+    [reg::DB_DEPTH_SIZE, reg::DB_DEPTH_VIEW, reg::DB_DEPTH_INFO, reg::DB_HTILE_DATA_BASE]
+        .map(|r| regs.get(r))
+}
+
+impl Latte {
+    /// Sets target `slot` (8: depth) from a packet of the command buffer, which carries
+    /// the surface: it holds while the slot's registers stay as they are now.
+    pub fn set_target(&mut self, regs: &RegisterFile, slot: usize, surface: SurfaceWords) {
+        match slot {
+            0..=7 => {
+                self.color_targets[slot] = surface;
+                self.announced[slot] = Some(color_target_regs(regs, slot as u32));
+            }
+            _ => {
+                self.depth_target = surface;
+                self.announced[8] = Some(depth_target_regs(regs));
+            }
+        }
+    }
+
+    /// Sets the target the register writes ending at guest address `end` bound, if
+    /// GX2 filed one there.
+    pub fn target_at(&mut self, regs: &RegisterFile, end: u32) {
+        if self.targets.is_empty() {
+            return;
+        }
+        if let Some((slot, surface)) = self.targets.at(end) {
+            self.set_target(regs, usize::from(slot), surface);
+        }
+    }
+
+    /// Sets the targets of slots whose registers changed since their surface was last
+    /// set, from the registers (a display list copied away from where it was recorded).
+    pub(super) fn resolve_targets(&mut self, regs: &RegisterFile) {
+        let table = self.targets.lock();
+        for slot in 0..8 {
+            let key = color_target_regs(regs, slot as u32);
+            if self.announced[slot] != Some(key) {
+                if let Some(surface) = table.by_regs.get(&(false, key)) {
+                    self.color_targets[slot] = *surface;
+                }
+            }
+        }
+        let key = depth_target_regs(regs);
+        if self.announced[8] != Some(key) {
+            if let Some(surface) = table.by_regs.get(&(true, key)) {
+                self.depth_target = *surface;
+            }
+        }
+    }
+}

@@ -345,6 +345,15 @@ impl Gx2State {
         self.lock_sink().lists.get(&thread).map(|list| (list.address, list.capacity))
     }
 
+    /// Guest address the next word of the display list being recorded goes to.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn display_list_cursor(&self) -> Option<u32> {
+        self.lock_sink()
+            .lists
+            .get(&self.active_thread)
+            .map(|list| list.address.wrapping_add(4 * list.words.len() as u32))
+    }
+
     pub(crate) fn recording(&self) -> bool {
         self.lock_sink().lists.contains_key(&self.active_thread)
     }

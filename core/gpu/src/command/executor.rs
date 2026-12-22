@@ -181,7 +181,7 @@ impl CommandProcessor {
     /// Fails on malformed packets or accesses outside guest memory.
     #[inline]
     pub fn execute(&mut self, words: &[u32], ctx: &mut CpContext<'_>) -> Result<(), GpuError> {
-        self.execute_nested(words, ctx, 0)
+        self.execute_nested(words, ctx, 0, None)
     }
 
     fn execute_nested(
@@ -189,13 +189,23 @@ impl CommandProcessor {
         words: &[u32],
         ctx: &mut CpContext<'_>,
         depth: u32,
+        address: Option<u32>,
     ) -> Result<(), GpuError> {
         for packet in parse(words) {
             self.stats.packets += 1;
             match packet? {
                 Packet::Type0 { register, values } => self.regs.set_range(register, values),
                 Packet::Type2 => {}
-                Packet::Type3 { opcode, body } => self.type3(opcode, body, ctx, depth)?,
+                Packet::Type3 { opcode, body } => {
+                    self.type3(opcode, body, ctx, depth)?;
+                    // A render target bound in a display list: its surface was filed by
+                    // where the register writes end.
+                    if let (opcode::SET_CONTEXT_REG, Some(address)) = (opcode, address) {
+                        let end = (body.as_ptr().addr() - words.as_ptr().addr()) / 4 + body.len();
+                        #[allow(clippy::cast_possible_truncation)]
+                        ctx.latte.target_at(&self.regs, address.wrapping_add(4 * end as u32));
+                    }
+                }
             }
         }
         Ok(())
@@ -350,7 +360,7 @@ impl CommandProcessor {
                         .iter()
                         .map(|b| u32::from_be_bytes(*b))
                         .collect();
-                    self.execute_nested(&words, ctx, depth + 1)?;
+                    self.execute_nested(&words, ctx, depth + 1, Some(start))?;
                 }
             }
             opcode::MEM_WRITE => {
@@ -439,12 +449,10 @@ impl CommandProcessor {
             }
             opcode::HLE_CLEAR => {
                 if let [flags, rest @ ..] = body {
-                    let color = SurfaceWords::parse(rest);
-                    let depth_words =
-                        rest.get(opcode::SURFACE_WORDS..).and_then(SurfaceWords::parse);
-                    if let Some(values) =
-                        rest.get(2 * opcode::SURFACE_WORDS..2 * opcode::SURFACE_WORDS + 6)
-                    {
+                    const WORDS: usize = opcode::CLEAR_SURFACE_WORDS;
+                    let color = SurfaceWords::parse_clear(rest);
+                    let depth_words = rest.get(WORDS..).and_then(SurfaceWords::parse_clear);
+                    if let Some(values) = rest.get(2 * WORDS..2 * WORDS + 6) {
                         let rgba = [values[0], values[1], values[2], values[3]].map(f32::from_bits);
                         ctx.latte.clear(
                             *flags,
@@ -487,10 +495,7 @@ impl CommandProcessor {
             opcode::HLE_SET_TARGET => {
                 if let [slot, rest @ ..] = body {
                     if let Some(surface) = SurfaceWords::parse(rest) {
-                        match *slot {
-                            0..=7 => ctx.latte.color_targets[*slot as usize] = surface,
-                            _ => ctx.latte.depth_target = surface,
-                        }
+                        ctx.latte.set_target(&self.regs, (*slot as usize).min(8), surface);
                     }
                 }
             }
@@ -627,20 +632,21 @@ mod tests {
     #[test]
     fn clear_copy_and_swap_reach_the_renderer() {
         let mut memory = memory();
-        let surface = [0x1000_0000, 2, 1, 1, 2, 4, 0, 0x1A, 0, 0];
+        let raw = [0x1000_0000, 2, 1, 1, 2, 4, 0, 0x1A, 0, 0];
+        let surface = SurfaceWords::parse(&raw).unwrap();
         let mut words = vec![
-            type3_header(opcode::HLE_CLEAR, 1 + 2 * opcode::SURFACE_WORDS + 6),
+            type3_header(opcode::HLE_CLEAR, 1 + 2 * opcode::CLEAR_SURFACE_WORDS + 6),
             opcode::clear::COLOR,
         ];
-        words.extend(surface);
-        words.extend([0; opcode::SURFACE_WORDS]);
+        words.extend(surface.to_clear_words());
+        words.extend([0; opcode::CLEAR_SURFACE_WORDS]);
         words.extend([0.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits));
         words.extend([0, 0]);
         words.push(type3_header(
             opcode::HLE_COPY_COLOR_BUFFER_TO_SCAN_BUFFER,
             1 + opcode::SURFACE_WORDS,
         ));
-        words.extend(surface);
+        words.extend(raw);
         words.push(opcode::scan_target::DRC);
         words.extend([type3_header(opcode::HLE_SWAP_SCAN_BUFFERS, 1), 0]);
 

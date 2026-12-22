@@ -290,7 +290,7 @@ fn submit_clear(
     color: Option<([u32; opcode::SURFACE_WORDS], [f32; 4])>,
     depth: Option<([u32; opcode::SURFACE_WORDS], f32, u32, u32)>,
 ) {
-    let mut body = Vec::with_capacity(2 * opcode::SURFACE_WORDS + 7);
+    let mut body = Vec::with_capacity(2 * opcode::CLEAR_SURFACE_WORDS + 7);
     let mut flags = 0;
     let (color_words, rgba) = match color {
         Some((words, rgba)) => {
@@ -311,9 +311,13 @@ fn submit_clear(
         }
         None => ([0; opcode::SURFACE_WORDS], 0.0, 0),
     };
+    let compact = |words: [u32; opcode::SURFACE_WORDS]| {
+        wiiu_gpu::latte::SurfaceWords::parse(&words)
+            .map_or([0; opcode::CLEAR_SURFACE_WORDS], |s| s.to_clear_words())
+    };
     body.push(flags);
-    body.extend(color_words);
-    body.extend(depth_words);
+    body.extend(compact(color_words));
+    body.extend(compact(depth_words));
     body.extend(rgba.map(f32::to_bits));
     body.push(depth_value.to_bits());
     body.push(stencil_value & 0xFF);

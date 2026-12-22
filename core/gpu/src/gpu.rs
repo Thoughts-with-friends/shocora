@@ -44,7 +44,7 @@ pub struct GpuStats {
 pub(crate) struct Engine {
     cp: CommandProcessor,
     display: Display,
-    latte: Latte,
+    pub(crate) latte: Latte,
     interrupts: PendingInterrupts,
     /// Command buffers executed: the retired timestamp.
     pub(crate) timestamp: u64,
@@ -60,6 +60,8 @@ pub struct GpuState {
     color_targets: [crate::latte::SurfaceWords; 8],
     depth_target: crate::latte::SurfaceWords,
     surfaces: Vec<TextureUpload>,
+    #[serde(default)]
+    targets: crate::latte::TargetEntries,
 }
 
 impl Engine {
@@ -84,12 +86,16 @@ impl Engine {
             color_targets: self.latte.color_targets,
             depth_target: self.latte.depth_target,
             surfaces,
+            targets: self.latte.targets.entries(),
         }
     }
 
     /// Goes on from `state`; the host renderer starts over like at a boot.
     pub fn restore_state(&mut self, state: GpuState, resolution_factor: u32) {
         let texture_rules = std::mem::take(&mut self.latte.texture_rules);
+        // The library holds the same table: keep it, with the saved entries.
+        let targets = self.latte.targets.clone();
+        targets.restore(state.targets);
         *self = Self {
             cp: state.cp,
             display: state.display,
@@ -99,6 +105,7 @@ impl Engine {
         };
         self.latte.color_targets = state.color_targets;
         self.latte.depth_target = state.depth_target;
+        self.latte.targets = targets;
         self.reset_renderer();
         self.set_resolution_factor(resolution_factor);
         self.latte.set_texture_rules(texture_rules);

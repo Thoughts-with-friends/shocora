@@ -64,7 +64,15 @@ pub const SET_ALL_CONTEXTS: u8 = 0x74;
 /// AA mode, (level << 16) | slice`.
 pub const SURFACE_WORDS: usize = 10;
 
-/// `[flags, color surface, depth surface, r, g, b, a, depth (f32 bits), stencil]`
+/// Words of a surface in [`HLE_CLEAR`], as many as in Cemu's clear packet.
+///
+/// `physical address, width, height, pitch, format | tile mode << 16 | AA mode << 24,
+/// swizzle, (level << 16) | slice, depth`. Display lists must keep Cemu's size.
+pub const CLEAR_SURFACE_WORDS: usize = 8;
+
+/// `[flags, color surface, depth surface, r, g, b, a, depth (f32 bits), stencil]`, the
+/// surfaces as [`CLEAR_SURFACE_WORDS`]: 23 words like Cemu's
+/// `IT_HLE_CLEAR_COLOR_DEPTH_STENCIL`.
 pub const HLE_CLEAR: u8 = 0xE0;
 /// `[surface, scan target (GX2ScanTarget)]`
 pub const HLE_COPY_COLOR_BUFFER_TO_SCAN_BUFFER: u8 = 0xE1;
