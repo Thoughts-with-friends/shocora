@@ -441,6 +441,29 @@ fn gx2_begin_display_list_ex(ctx: &mut HleContext<'_>, address: u32, size: u32, 
     ctx.os.gx2.begin_display_list(address, size);
 }
 
+/// `SHOCORA_DLDUMP=<file>`: the first 64 lists recorded at each address, for
+/// comparison with Cemu's `CEMU_DLDUMP`.
+fn dl_dump(address: u32, words: &[u32]) {
+    use std::io::Write as _;
+    type Dump = std::sync::Mutex<(std::fs::File, std::collections::HashMap<u32, u32>)>;
+    static DUMP: std::sync::OnceLock<Option<Dump>> = std::sync::OnceLock::new();
+    let dump = DUMP.get_or_init(|| {
+        let file = std::fs::File::create(std::env::var_os("SHOCORA_DLDUMP")?).ok()?;
+        Some(std::sync::Mutex::new((file, std::collections::HashMap::new())))
+    });
+    let Some(Ok(mut dump)) = dump.as_ref().map(std::sync::Mutex::lock) else { return };
+    let count = dump.1.entry(address).or_insert(0);
+    *count += 1;
+    if *count > 64 {
+        return;
+    }
+    let mut line = format!("L {address:08x} {:x}", words.len() * 4);
+    for word in words {
+        line.push_str(&format!(" {word:08x}"));
+    }
+    let _ = writeln!(dump.0, "{line}");
+}
+
 /// A type-2 packet: one word the command processor skips.
 const TYPE2_FILLER: u32 = 0x8000_0000;
 
@@ -478,6 +501,7 @@ pub(super) fn gx2_end_display_list(
             .enumerate()
             .try_for_each(|(i, word)| ctx.memory.write_u32(list.address + 4 * i as u32, *word)),
     };
+    dl_dump(list.address, words);
     ctx.os.gx2.recycle_display_list(list.words);
     written?;
     Ok(count as u32 * 4)

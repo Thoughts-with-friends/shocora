@@ -27,12 +27,69 @@ fn gx2r_set_allocator(ctx: &mut HleContext<'_>, alloc: u32, free: u32) {
 }
 
 /// Cache invalidation: memory is always coherent here, but the GPU learns which buffers
-/// the CPU wrote. Whole-memory invalidations are ignored, as Cemu does.
+/// the CPU wrote. Whole-memory invalidations are ignored, as Cemu does. GPU-side
+/// invalidations go into the command stream as Cemu's `SURFACE_SYNC` packet.
 #[hle_export(lib = "gx2", name = "GX2Invalidate")]
-fn gx2_invalidate(ctx: &mut HleContext<'_>, _flags: u32, address: u32, size: u32) {
+fn gx2_invalidate(ctx: &mut HleContext<'_>, flags: u32, address: u32, size: u32) {
     if address != 0 && size != u32::MAX {
         ctx.gpu.note_cpu_write(address, size);
     }
+    emit_invalidate(&mut ctx.os.gx2, flags, address, size);
+}
+
+/// The `SURFACE_SYNC` packet of a GPU-side invalidation (none for CPU-only flags).
+pub(crate) fn emit_invalidate(gx2: &mut impl super::Emit, flags: u32, address: u32, size: u32) {
+    let coher = coher_cntl(flags);
+    if coher == 0 {
+        return;
+    }
+    let units = if size == u32::MAX { 0x00FF_FFFF } else { size.wrapping_add(0xFF) >> 8 };
+    gx2.emit(
+        wiiu_gpu::command::opcode::SURFACE_SYNC,
+        &[coher | COHER_ENGINE_ME, units, super::physical(address) >> 8, 4],
+    );
+}
+
+/// `GX2InvalidationFlag::GPU_SHADER`.
+pub(crate) const INVALIDATE_SHADER: u32 = 1 << 3;
+
+/// `COHER_CNTL` engine bit Cemu adds to every GPU-side invalidation.
+const COHER_ENGINE_ME: u32 = 1 << 31;
+
+/// `GX2InvalidationFlag` to `COHER_CNTL`, as Cemu's `GX2Invalidate`.
+fn coher_cntl(flags: u32) -> u32 {
+    const TC: u32 = 1 << 23;
+    const CB: u32 = 1 << 25;
+    const DB: u32 = 1 << 26;
+    const SH: u32 = 1 << 27;
+    const SX: u32 = 1 << 28;
+    const CB_ALL_DEST: u32 = 0xFF << 6;
+    const DB_DEST: u32 = 1 << 14;
+    const SO_DEST: u32 = 0xF << 2;
+    const DEST_BASE_0: u32 = 1;
+    let mut c = 0;
+    if flags & 0b11 != 0 {
+        c |= TC; // attribute or texture
+    }
+    if flags & (1 << 2) != 0 {
+        c |= TC | SH; // uniform block
+    }
+    if flags & (1 << 3) != 0 {
+        c |= SH; // shader
+    }
+    if flags & (1 << 4) != 0 {
+        c |= CB | CB_ALL_DEST; // color buffer
+    }
+    if flags & (1 << 5) != 0 {
+        c |= DB | DB_DEST; // depth buffer
+    }
+    if flags & (1 << 7) != 0 {
+        c |= SX | SO_DEST; // stream out
+    }
+    if flags & (1 << 8) != 0 {
+        c |= SX | DB | CB | TC | DEST_BASE_0; // export buffer
+    }
+    c
 }
 
 /// `GX2SurfaceFormat` flag of the sRGB formats.

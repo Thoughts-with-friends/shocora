@@ -124,6 +124,9 @@ pub(crate) fn set_shader_mode(gx2: &mut Gx2State, mode: u32, sdk: u32, r: Shader
     if !compute && sdk >= THREAD_GROUPING_SDK {
         gx2.emit(opcode::SET_ALL_CONTEXTS, &[reg::SPI_THREAD_GROUPING - base::CONTEXT, 1]);
     }
+    if mode != SHADER_MODE_UNIFORM_REGISTER {
+        crate::gx2::setup::emit_invalidate(gx2, crate::gx2::setup::INVALIDATE_SHADER, 0, u32::MAX);
+    }
 }
 
 #[hle_export(lib = "gx2", name = "GX2SetShaderModeEx")]

@@ -185,12 +185,14 @@ pub(super) fn gx2_set_stencil_mask(
     back_write: u32,
     back_ref: u32,
 ) {
+    // One packet per register, as Cemu writes them.
     ctx.os.gx2.set_context(
         reg::DB_STENCILREFMASK,
-        &[
-            stencil_mask(front_compare, front_write, front_ref),
-            stencil_mask(back_compare, back_write, back_ref),
-        ],
+        &[stencil_mask(front_compare, front_write, front_ref)],
+    );
+    ctx.os.gx2.set_context(
+        reg::DB_STENCILREFMASK_BF,
+        &[stencil_mask(back_compare, back_write, back_ref)],
     );
 }
 
@@ -199,8 +201,9 @@ pub(super) fn gx2_set_stencil_mask_reg(
     ctx: &mut HleContext<'_>,
     source: u32,
 ) -> Result<(), HleError> {
-    let words = load::<2>(ctx, source)?;
-    ctx.os.gx2.set_context(reg::DB_STENCILREFMASK, &words);
+    let [front, back] = load::<2>(ctx, source)?;
+    ctx.os.gx2.set_context(reg::DB_STENCILREFMASK, &[front]);
+    ctx.os.gx2.set_context(reg::DB_STENCILREFMASK_BF, &[back]);
     Ok(())
 }
 

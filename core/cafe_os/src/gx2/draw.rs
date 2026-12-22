@@ -42,6 +42,16 @@ pub(super) fn draw_setup(
     instances: u32,
 ) {
     gx2.emit(opcode::SET_CTL_CONST, &[0, base_vertex]);
+    draw_setup_after_base(gx2, mode, index_type, instances);
+}
+
+/// The part of [`draw_setup`] after the base vertex.
+pub(super) fn draw_setup_after_base(
+    gx2: &mut impl Emit,
+    mode: u32,
+    index_type: u32,
+    instances: u32,
+) {
     gx2.set_config(config::VGT_PRIMITIVE_TYPE, &[mode]);
     gx2.emit(opcode::INDEX_TYPE, &[index_type]);
     gx2.emit(opcode::NUM_INSTANCES, &[instances]);
@@ -86,8 +96,10 @@ fn gx2_draw_indexed_ex2(
     instances: u32,
     base_instance: u32,
 ) -> Result<(), HleError> {
+    // Base vertex first, then base instance, as Cemu orders them.
+    ctx.os.gx2.emit(opcode::SET_CTL_CONST, &[0, base_vertex]);
     ctx.os.gx2.emit(opcode::SET_CTL_CONST, &[1, base_instance]);
-    draw_setup(&mut ctx.os.gx2, mode, index_type, base_vertex, instances);
+    draw_setup_after_base(&mut ctx.os.gx2, mode, index_type, instances);
     ctx.os.gx2.emit(opcode::DRAW_INDEX_2, &[u32::MAX, physical(indices), 0, count, 0]);
     ctx.os.gx2.emit(opcode::SET_CTL_CONST, &[1, 0]);
     super::flush_if_large(ctx)

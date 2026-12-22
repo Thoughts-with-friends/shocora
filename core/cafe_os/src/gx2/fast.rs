@@ -31,8 +31,8 @@ use wiiu_memory::Memory;
 use super::{
     Emit, FLUSH_THRESHOLD, Gx2Sink, SharedSink,
     draw::{
-        SAMPLER_BASE_PIXEL, SAMPLER_BASE_VERTEX, draw_setup, emit_uniform_registers,
-        set_buffer_resource,
+        SAMPLER_BASE_PIXEL, SAMPLER_BASE_VERTEX, draw_setup, draw_setup_after_base,
+        emit_uniform_registers, set_buffer_resource,
         shaders_textures::{emit_sampler, emit_texture},
     },
     physical,
@@ -183,8 +183,9 @@ fn run(
         }
         Gx2Call::DrawIndexedEx2 => {
             // (mode, count, index_type, indices, base_vertex, instances, base_instance)
+            gx2.emit(opcode::SET_CTL_CONST, &[0, r[7]]);
             gx2.emit(opcode::SET_CTL_CONST, &[1, r[9]]);
-            draw_setup(gx2, a, c, r[7], r[8]);
+            draw_setup_after_base(gx2, a, c, r[8]);
             gx2.emit(opcode::DRAW_INDEX_2, &[u32::MAX, physical(d), 0, b, 0]);
             gx2.emit(opcode::SET_CTL_CONST, &[1, 0]);
         }
