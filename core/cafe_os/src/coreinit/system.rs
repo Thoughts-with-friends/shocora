@@ -38,9 +38,11 @@ fn os_enable_interrupts(ctx: &mut HleContext<'_>) -> bool {
     std::mem::replace(&mut ctx.os.coreinit.interrupts_enabled, true)
 }
 
+/// As Cemu: only ranges inside 0xE8000000..0xEC000000 count as valid.
 #[hle_export(lib = "coreinit", name = "OSIsAddressRangeDCValid")]
-fn os_is_address_range_dc_valid(ctx: &mut HleContext<'_>, address: u32, size: u32) -> bool {
-    ctx.memory.is_mapped(address, size)
+fn os_is_address_range_dc_valid(_ctx: &mut HleContext<'_>, address: u32, size: u32) -> bool {
+    const VALID: std::ops::Range<u32> = 0xE800_0000..0xEC00_0000;
+    VALID.contains(&address) && VALID.contains(&address.wrapping_add(size).wrapping_sub(1))
 }
 
 /// The debugger never runs; the guest reads the shutdown reason as "none".

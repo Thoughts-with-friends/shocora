@@ -150,12 +150,11 @@ fn gx2_get_pixel_shader_gprs(ctx: &mut HleContext<'_>, shader: u32) -> Result<u3
     Ok(resources(ctx, shader)? & 0xFF)
 }
 
+/// Always 0, as Cemu's version returns: it shifts the big-endian word before
+/// swapping it, which leaves nothing in the low byte.
 #[hle_export(lib = "gx2", name = "GX2GetPixelShaderStackEntries")]
-fn gx2_get_pixel_shader_stack_entries(
-    ctx: &mut HleContext<'_>,
-    shader: u32,
-) -> Result<u32, HleError> {
-    Ok((resources(ctx, shader)? >> 8) & 0xFF)
+const fn gx2_get_pixel_shader_stack_entries(_ctx: &mut HleContext<'_>, _shader: u32) -> u32 {
+    0
 }
 
 #[hle_export(lib = "gx2", name = "GX2GetGeometryShaderGPRs")]
