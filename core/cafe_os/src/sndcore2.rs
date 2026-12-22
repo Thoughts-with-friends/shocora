@@ -122,6 +122,10 @@ struct AxVoice {
     /// over a frame, as a jump would be heard as a click.
     gains: [f32; 2],
     loop_count: u32,
+    /// Absolute current offset when the title last asked for the loop count (Cemu's
+    /// `vpbLoopTracker_prevCurrentOffset`).
+    #[serde(default)]
+    loop_tracker_offset: u32,
     /// `AXSetVoiceBiquad`, then `AXSetVoiceLpf`: applied in this order, as the DSP does.
     #[serde(default)]
     biquad: Option<Biquad>,
@@ -130,6 +134,43 @@ struct AxVoice {
 }
 
 impl AxVoice {
+    /// `AXGetVoiceLoopCount`: counts the loops since the last call from where the voice
+    /// was then and is now, as Cemu does (a stream loops forward into its next buffer, which
+    /// the playback position alone does not show).
+    fn track_loops(&mut self, samples_per_frame: u32) -> u32 {
+        let v = &self.voice;
+        let base = match v.format {
+            SampleFormat::Adpcm => v.base_address.wrapping_mul(2),
+            SampleFormat::Pcm16 => v.base_address / 2,
+            SampleFormat::Pcm8 => v.base_address,
+        };
+        let loop_offset = base.wrapping_add(v.loop_offset);
+        let end_offset = base.wrapping_add(v.end_offset);
+        let current = base.wrapping_add(v.current_offset);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ratio = (v.ratio * 65536.0) as u32;
+        let loop_length = if ratio == 0 {
+            0
+        } else {
+            (u64::from(end_offset.wrapping_sub(loop_offset)) * 0x10000 / u64::from(ratio)) as u32
+        };
+        let previous = self.loop_tracker_offset;
+        if loop_offset < end_offset && ratio != 0 && loop_length <= samples_per_frame {
+            // Loops shorter than a frame.
+            let span = previous.wrapping_sub(loop_offset).wrapping_add(samples_per_frame);
+            if let Some(loops) = span.checked_div(loop_length) {
+                self.loop_count = self.loop_count.wrapping_add(loops);
+            }
+        } else if previous <= end_offset
+            && ((loop_offset > end_offset && current >= loop_offset)
+                || (current < previous && current >= loop_offset))
+        {
+            self.loop_count = self.loop_count.wrapping_add(1);
+        }
+        self.loop_tracker_offset = current;
+        self.loop_count
+    }
+
     fn new() -> Self {
         Self {
             voice: Voice::new(SampleFormat::Pcm16, 0, 0),
@@ -141,6 +182,7 @@ impl AxVoice {
             tv_right: 0.0,
             gains: [0.0; 2],
             loop_count: 0,
+            loop_tracker_offset: 0,
             biquad: None,
             lpf: None,
         }
@@ -349,7 +391,6 @@ impl CafeOs {
             }
             voice.gains = target;
             if voice.voice.looping && voice.voice.current_offset < before {
-                voice.loop_count += 1;
                 log::debug!(
                     "voice {address:08x} looped to {:08x} (offset {:x} of base {:08x})",
                     voice.voice.base_address.wrapping_add(voice.voice.loop_offset / 2),
@@ -366,12 +407,29 @@ impl CafeOs {
             let _ = memory.write_u32(address + vpb::STATE, 0);
         }
         let samples = mix.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect::<Vec<_>>();
+        audio_dump(&samples);
         self.play_frame(memory, &samples);
         self.run_final_mix(memory, &samples);
         self.ax.frames_mixed = self.ax.frames_mixed.wrapping_add(1);
         let output = &mut self.ax.output;
         let excess = output.len().saturating_sub(MAX_QUEUED_OUTPUT);
         output.drain(..excess);
+    }
+}
+
+/// `SHOCORA_AUDIODUMP=<file>`: the TV mix of every AX frame, as stereo little-endian
+/// 16-bit samples (Cemu's `CEMU_AUDIODUMP` writes the same), to compare the two.
+fn audio_dump(samples: &[i16]) {
+    use std::io::Write as _;
+    static DUMP: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let dump = DUMP.get_or_init(|| {
+        let file = std::fs::File::create(std::env::var_os("SHOCORA_AUDIODUMP")?).ok()?;
+        Some(std::sync::Mutex::new(file))
+    });
+    if let Some(Ok(mut file)) = dump.as_ref().map(std::sync::Mutex::lock) {
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let _ = file.write_all(&bytes);
     }
 }
 

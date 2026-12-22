@@ -39,7 +39,8 @@ pub(super) fn ax_get_voice_current_offset_ex(
 
 #[hle_export(lib = "sndcore2", name = "AXGetVoiceLoopCount")]
 pub(super) fn ax_get_voice_loop_count(ctx: &mut HleContext<'_>, voice: u32) -> u32 {
-    ctx.os.ax.voices.get(&voice).map_or(0, |v| v.loop_count)
+    let samples_per_frame = ctx.os.ax.samples_per_frame();
+    ctx.os.ax.voices.get_mut(&voice).map_or(0, |v| v.track_loops(samples_per_frame))
 }
 
 #[hle_export(lib = "sndcore2", name = "AXSetVoiceType")]
