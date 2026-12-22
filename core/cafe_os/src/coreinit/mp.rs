@@ -85,6 +85,12 @@ pub struct RunningTasks {
     task: u32,
     caller_lr: u32,
     ran_any: bool,
+    /// `granularity` of the `MPRunTasksFromTaskQ` call: Cemu yields between batches this size.
+    #[serde(default)]
+    granularity: u32,
+    /// Tasks run in the current batch.
+    #[serde(default)]
+    batch_done: u32,
 }
 
 /// Per-thread continuations.
@@ -409,7 +415,7 @@ fn next_task(ctx: &mut HleContext<'_>, address: u32) -> Result<Option<u32>, HleE
 fn mp_run_tasks_from_task_q(
     ctx: &mut HleContext<'_>,
     address: u32,
-    _granularity: u32,
+    granularity: u32,
 ) -> Result<(), HleError> {
     let Some(entry) = next_task(ctx, address)? else {
         ctx.cpu.gpr[3] =
@@ -419,11 +425,17 @@ fn mp_run_tasks_from_task_q(
     let stub = return_stub(ctx)?;
     let me = ctx.os.coreinit.threads.current;
     let caller_lr = ctx.cpu.lr;
-    ctx.os
-        .coreinit
-        .mp
-        .running
-        .insert(me, RunningTasks { queue: Some(address), task: entry, caller_lr, ran_any: true });
+    ctx.os.coreinit.mp.running.insert(
+        me,
+        RunningTasks {
+            queue: Some(address),
+            task: entry,
+            caller_lr,
+            ran_any: true,
+            granularity: granularity.max(1),
+            batch_done: 1,
+        },
+    );
     enter_task(ctx, entry, stub)
 }
 
@@ -449,11 +461,17 @@ fn mp_run_task(ctx: &mut HleContext<'_>, entry: u32) -> Result<(), HleError> {
     let stub = return_stub(ctx)?;
     let me = ctx.os.coreinit.threads.current;
     let caller_lr = ctx.cpu.lr;
-    ctx.os
-        .coreinit
-        .mp
-        .running
-        .insert(me, RunningTasks { queue: None, task: entry, caller_lr, ran_any: true });
+    ctx.os.coreinit.mp.running.insert(
+        me,
+        RunningTasks {
+            queue: None,
+            task: entry,
+            caller_lr,
+            ran_any: true,
+            granularity: 1,
+            batch_done: 1,
+        },
+    );
     enter_task(ctx, entry, stub)
 }
 
@@ -482,16 +500,29 @@ fn mp_task_return(ctx: &mut HleContext<'_>) -> Result<(), HleError> {
         ctx.memory.write_u32(address + queue::STATE, queue_state::DONE)?;
     }
 
+    let mut result = u32::from(run.ran_any);
     if let Some(queue) = run.queue {
         if let Some(entry) = next_task(ctx, queue)? {
             let stub = return_stub(ctx)?;
-            ctx.os.coreinit.mp.running.insert(me, RunningTasks { task: entry, ..run });
+            // Cemu gives the scheduler a turn before each batch after the first.
+            let batch_done = if run.batch_done >= run.granularity {
+                ctx.os.coreinit.threads.request(super::thread::Reschedule::Yield);
+                1
+            } else {
+                run.batch_done + 1
+            };
+            ctx.os.coreinit.mp.running.insert(me, RunningTasks { task: entry, batch_done, ..run });
             return enter_task(ctx, entry, stub);
+        }
+        // A queue that left the run state reports whether it is done, as in Cemu.
+        let state = ctx.memory.read_u32(queue + queue::STATE)?;
+        if state != queue_state::RUN {
+            result = u32::from(state & queue_state::DONE != 0);
         }
     }
     // Back to the original caller: this stub's `blr` follows `lr`.
     ctx.cpu.lr = run.caller_lr;
-    ctx.cpu.gpr[3] = u32::from(run.ran_any);
+    ctx.cpu.gpr[3] = result;
     Ok(())
 }
 
