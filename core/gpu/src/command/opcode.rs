@@ -71,9 +71,9 @@ pub const SURFACE_WORDS: usize = 10;
 pub const CLEAR_SURFACE_WORDS: usize = 8;
 
 /// `[flags, color surface, depth surface, r, g, b, a, depth (f32 bits), stencil]`, the
-/// surfaces as [`CLEAR_SURFACE_WORDS`]: 23 words like Cemu's
+/// surfaces as [`CLEAR_SURFACE_WORDS`]: 23 words and the opcode of Cemu's
 /// `IT_HLE_CLEAR_COLOR_DEPTH_STENCIL`.
-pub const HLE_CLEAR: u8 = 0xE0;
+pub const HLE_CLEAR: u8 = 0xF5;
 /// `[surface, scan target (GX2ScanTarget)]`
 pub const HLE_COPY_COLOR_BUFFER_TO_SCAN_BUFFER: u8 = 0xE1;
 /// `[]` — flip all scan buffers with pending copies.
@@ -93,7 +93,7 @@ pub const HLE_BEGIN_OCCLUSION_QUERY: u8 = 0xFA;
 pub const HLE_END_OCCLUSION_QUERY: u8 = 0xFB;
 /// `[0]`: `GX2DrawDone` reads back the linear targets drawn so far before the GPU goes on
 /// (Cemu's `IT_HLE_SYNC_ASYNC_OPERATIONS`).
-pub const HLE_SYNC_READBACKS: u8 = 0xFC;
+pub const HLE_SYNC_READBACKS: u8 = 0xEF;
 
 /// `flags` of [`HLE_CLEAR`].
 pub mod clear {
