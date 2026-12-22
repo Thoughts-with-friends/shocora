@@ -22,19 +22,33 @@ use wiiu_hle_macros::hle_export;
 
 use crate::hle::{HleContext, HleError};
 
-/// Room for the heap header at the start of the managed range.
-const UNIT_HEAP_HEADER: u32 = 0x40;
+/// `sizeof(MEMUnitHeap)`: `MEMHeapBase`, then the free list head and the block size.
+const UNIT_HEAP_HEADER: u32 = 0x48;
+/// `MEMUnitHeap::firstFreeBlock`.
+const FIRST_FREE_BLOCK: u32 = 0x40;
+/// `MEMUnitHeap::blockSize`.
+const BLOCK_SIZE: u32 = 0x44;
+/// `MEMHeapBase::flags`.
+const FLAGS: u32 = 0x33;
+/// `MEM_HEAP_OPTION_CLEAR` and `MEM_HEAP_OPTION_FILL`.
+const OPTION_CLEAR: u8 = 1 << 0;
+const OPTION_FILL: u8 = 1 << 1;
+/// `MEMGetFillValForHeap` kinds.
+const FILL_ON_ALLOC: usize = 1;
+const FILL_ON_FREE: usize = 2;
+/// `MIN_ALIGNMENT` of Cemu's unit heap.
+const MIN_ALIGNMENT: u32 = 4;
 
-/// One unit heap; the free list lives on the host.
+/// A unit heap. Its free list lives in guest memory, as in Cemu's `MEMUnitHeap`: the header
+/// holds the first free block and each free block the next one.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
-pub struct UnitHeap {
-    free: Vec<u32>,
-    capacity: u32,
-}
+pub struct UnitHeap;
 
 /// Every unit heap, by handle.
 pub type UnitHeaps = HashMap<u32, UnitHeap>;
 
+/// As Cemu's `MEMCreateUnitHeapEx`: the blocks follow the 0x48-byte header, aligned, and are
+/// chained lowest address first.
 #[hle_export(lib = "coreinit", name = "MEMCreateUnitHeapEx")]
 fn mem_create_unit_heap_ex(
     ctx: &mut HleContext<'_>,
@@ -42,22 +56,44 @@ fn mem_create_unit_heap_ex(
     size: u32,
     block_size: u32,
     align: u32,
-    _flags: u32,
+    flags: u32,
 ) -> Result<u32, HleError> {
-    let align = align.max(4);
-    let first = (start + UNIT_HEAP_HEADER).next_multiple_of(align);
-    let stride = block_size.next_multiple_of(align);
-    if stride == 0 || first >= start.saturating_add(size) {
+    let end = start.wrapping_add(size) & !(MIN_ALIGNMENT - 1);
+    let start = start.next_multiple_of(MIN_ALIGNMENT);
+    let align = align.max(MIN_ALIGNMENT);
+    if start > end {
         return Ok(0);
     }
-    let capacity = (start + size - first) / stride;
-    // Allocation order matches the guest's list: lowest address first.
-    let free = (0..capacity).rev().map(|i| first + i * stride).collect();
+    let first = (start + UNIT_HEAP_HEADER).next_multiple_of(align);
+    let stride = block_size.next_multiple_of(align);
+    if first > end || stride == 0 {
+        return Ok(0);
+    }
+    let count = (end - first) / stride;
+    if count == 0 {
+        return Ok(0);
+    }
     // Titles read the header themselves: Paper Mario: Color Splash frees a pooled object
     // only when the block lies between the heap and its end, so a blank header leaked it
     // and left a stale handle that crashed after the title screen.
-    super::write_header(ctx.memory, start, super::magic::UNIT, UNIT_HEAP_HEADER, start + size)?;
-    ctx.os.coreinit.unit_heaps.insert(start, UnitHeap { free, capacity });
+    super::write_header(
+        ctx.memory,
+        start,
+        super::magic::UNIT,
+        UNIT_HEAP_HEADER,
+        first + count * stride,
+    )?;
+    ctx.memory.write_u32(start + super::header::HEAP_START, first)?;
+    #[allow(clippy::cast_possible_truncation)]
+    ctx.memory.write_u8(start + FLAGS, flags as u8)?;
+    ctx.memory.write_u32(start + FIRST_FREE_BLOCK, first)?;
+    ctx.memory.write_u32(start + BLOCK_SIZE, stride)?;
+    for i in 0..count {
+        let block = first + i * stride;
+        let next = if i + 1 == count { 0 } else { block + stride };
+        ctx.memory.write_u32(block, next)?;
+    }
+    ctx.os.coreinit.unit_heaps.insert(start, UnitHeap);
     Ok(start)
 }
 
@@ -67,29 +103,61 @@ fn mem_destroy_unit_heap(ctx: &mut HleContext<'_>, heap: u32) -> u32 {
     heap
 }
 
+/// Takes the first free block, cleared or filled as the heap's options ask.
 #[hle_export(lib = "coreinit", name = "MEMAllocFromUnitHeap")]
-fn mem_alloc_from_unit_heap(ctx: &mut HleContext<'_>, heap: u32) -> u32 {
-    ctx.os.coreinit.unit_heaps.get_mut(&heap).and_then(|h| h.free.pop()).unwrap_or(0)
+fn mem_alloc_from_unit_heap(ctx: &mut HleContext<'_>, heap: u32) -> Result<u32, HleError> {
+    let block = ctx.memory.read_u32(heap + FIRST_FREE_BLOCK)?;
+    if block == 0 {
+        return Ok(0);
+    }
+    let next = ctx.memory.read_u32(block)?;
+    ctx.memory.write_u32(heap + FIRST_FREE_BLOCK, next)?;
+    let flags = ctx.memory.read_u8(heap + FLAGS)?;
+    let size = ctx.memory.read_u32(heap + BLOCK_SIZE)?;
+    if flags & OPTION_CLEAR != 0 {
+        ctx.memory.fill(block, size, 0)?;
+    } else if flags & OPTION_FILL != 0 {
+        #[allow(clippy::cast_possible_truncation)]
+        let value = ctx.os.coreinit.heap_fill.get(FILL_ON_ALLOC).copied().unwrap_or(0) as u8;
+        ctx.memory.fill(block, size, value)?;
+    }
+    Ok(block)
 }
 
+/// Puts the block back at the head of the free list.
 #[hle_export(lib = "coreinit", name = "MEMFreeToUnitHeap")]
-fn mem_free_to_unit_heap(ctx: &mut HleContext<'_>, heap: u32, block: u32) {
-    if block != 0 {
-        if let Some(heap) = ctx.os.coreinit.unit_heaps.get_mut(&heap) {
-            heap.free.push(block);
-        }
+fn mem_free_to_unit_heap(ctx: &mut HleContext<'_>, heap: u32, block: u32) -> Result<(), HleError> {
+    if block == 0 {
+        return Ok(());
     }
+    let flags = ctx.memory.read_u8(heap + FLAGS)?;
+    if flags & OPTION_FILL != 0 {
+        let size = ctx.memory.read_u32(heap + BLOCK_SIZE)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let value = ctx.os.coreinit.heap_fill.get(FILL_ON_FREE).copied().unwrap_or(0) as u8;
+        ctx.memory.fill(block, size, value)?;
+    }
+    let first = ctx.memory.read_u32(heap + FIRST_FREE_BLOCK)?;
+    ctx.memory.write_u32(block, first)?;
+    ctx.memory.write_u32(heap + FIRST_FREE_BLOCK, block)?;
+    Ok(())
 }
 
 #[hle_export(lib = "coreinit", name = "MEMCountFreeBlockForUnitHeap")]
-#[allow(clippy::cast_possible_truncation)]
-fn mem_count_free_block_for_unit_heap(ctx: &mut HleContext<'_>, heap: u32) -> u32 {
-    ctx.os.coreinit.unit_heaps.get(&heap).map_or(0, |h| {
-        debug_assert!(h.free.len() as u32 <= h.capacity);
-        h.free.len() as u32
-    })
+fn mem_count_free_block_for_unit_heap(
+    ctx: &mut HleContext<'_>,
+    heap: u32,
+) -> Result<u32, HleError> {
+    let mut count = 0;
+    let mut block = ctx.memory.read_u32(heap + FIRST_FREE_BLOCK)?;
+    while block != 0 {
+        count += 1;
+        block = ctx.memory.read_u32(block)?;
+    }
+    Ok(count)
 }
 
+/// Cemu's formula: the blocks, the worst-case alignment padding and the header.
 #[hle_export(lib = "coreinit", name = "MEMCalcHeapSizeForUnitHeap")]
 fn mem_calc_heap_size_for_unit_heap(
     _ctx: &mut HleContext<'_>,
@@ -97,8 +165,8 @@ fn mem_calc_heap_size_for_unit_heap(
     count: u32,
     align: u32,
 ) -> u32 {
-    let align = align.max(4);
-    UNIT_HEAP_HEADER.next_multiple_of(align) + block_size.next_multiple_of(align) * count
+    let stride = block_size.wrapping_add(align.wrapping_sub(1)) & !align.wrapping_sub(1);
+    count.wrapping_mul(stride).wrapping_add(align.wrapping_sub(4)).wrapping_add(UNIT_HEAP_HEADER)
 }
 
 /// `MEMAllocator::funcs`: `(*alloc)(allocator, size)`.
@@ -247,14 +315,18 @@ mod tests {
         let heap = env.call("coreinit", "MEMCreateUnitHeapEx", &[SCRATCH, 0x140, 0x40, 0x40, 0]);
         assert_eq!(heap, SCRATCH);
         assert_eq!(env.memory.read_u32(heap).unwrap(), 0x554E_5448);
+        // Cemu's layout: a 0x48-byte header, then blocks aligned to 0x40.
+        assert_eq!(env.memory.read_u32(heap + 0x18).unwrap(), SCRATCH + 0x80);
         assert_eq!(env.memory.read_u32(heap + 0x1C).unwrap(), SCRATCH + 0x140);
-        assert_eq!(env.call("coreinit", "MEMCountFreeBlockForUnitHeap", &[heap]), 4);
+        assert_eq!(env.call("coreinit", "MEMCountFreeBlockForUnitHeap", &[heap]), 3);
         let first = env.call("coreinit", "MEMAllocFromUnitHeap", &[heap]);
-        assert_eq!(first, SCRATCH + 0x40);
+        assert_eq!(first, SCRATCH + 0x80);
         let second = env.call("coreinit", "MEMAllocFromUnitHeap", &[heap]);
-        assert_eq!(second, SCRATCH + 0x80);
+        assert_eq!(second, SCRATCH + 0xC0);
         env.call("coreinit", "MEMFreeToUnitHeap", &[heap, first]);
         assert_eq!(env.call("coreinit", "MEMAllocFromUnitHeap", &[heap]), first);
+        assert_eq!(env.call("coreinit", "MEMCountFreeBlockForUnitHeap", &[heap]), 1);
+        assert_eq!(env.call("coreinit", "MEMCalcHeapSizeForUnitHeap", &[0x30, 3, 0x40]), 0x144);
     }
 
     /// Intent: an expanded-heap allocator hands `MEMAllocFromAllocator` and

@@ -61,7 +61,7 @@ pub mod magic {
 }
 
 /// Offsets inside `MEMHeapBase`, which games read directly.
-mod header {
+pub(super) mod header {
     pub const MAGIC: u32 = 0x00;
     pub const HEAP_START: u32 = 0x18;
     pub const HEAP_END: u32 = 0x1C;
