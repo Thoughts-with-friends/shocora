@@ -17,6 +17,22 @@ pub const DEFAULT_STACKS: u32 = BASE + 0x1440;
 pub const DEFAULT_STACK_SIZE: u32 = 0x10_0000;
 /// `_defaultThreadName[3]`, 64 bytes each.
 pub const DEFAULT_THREAD_NAMES: u32 = BASE + 0x30_E940;
+/// `g_ghs_data`: the C runtime's `FILE` table and globals.
+pub const GHS_DATA: u32 = BASE + 0x34_3F20;
+/// `_iob[100]`, 16 bytes per `FILE`.
+pub const GHS_IOB: u32 = GHS_DATA;
+/// `_iob_lock[100]`: the per-file lock index of each `FILE`.
+pub const GHS_IOB_LOCK: u32 = GHS_DATA + 0x640;
+/// `__gh_FOPEN_MAX` (16 bits).
+pub const GHS_FOPEN_MAX: u32 = GHS_DATA + 0x7D0;
+/// `environ`.
+pub const GHS_ENVIRON: u32 = GHS_DATA + 0x7D4;
+/// `errno`, the shared one.
+pub const GHS_ERRNO: u32 = GHS_DATA + 0x7D8;
+/// `_flockMutexArray[100]`: the per-file locks, one `OSMutex` each.
+pub const GHS_FLOCK_MUTEXES: u32 = BASE + 0x34_4700;
+/// `sizeof(OSMutex)`.
+pub const OS_MUTEX_SIZE: u32 = 0x2C;
 /// `g_system_info`.
 pub const SYSTEM_INFO: u32 = BASE + 0x37_D280;
 /// `_g_coreinitCallbackThreadStack`.

@@ -204,6 +204,11 @@ pub struct Scheduler {
     pub mutexes: HashMap<u32, MutexState>,
     pending: Option<Reschedule>,
     run_counter: u64,
+    /// `OSDisableInterrupts` in effect, per core. Cemu keeps the mask in the core and sets
+    /// it again whenever the scheduler loads a thread, so it holds only until the next
+    /// scheduling decision on that core.
+    #[serde(default)]
+    pub interrupts_disabled: [bool; CORE_COUNT as usize],
     /// The current thread of each core (0: none), when they run side by side.
     #[serde(default)]
     pub cores: [u32; CORE_COUNT as usize],

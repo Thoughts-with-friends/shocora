@@ -69,7 +69,6 @@ pub struct CoreinitState {
     pub default_threads: [u32; 3],
     /// `OSGetSystemMessageQueue` result (0 until first call).
     pub system_message_queue: u32,
-    pub interrupts_enabled: bool,
     /// `OSSystemInfo` returned by `OSGetSystemInfo` (0 until first call).
     pub system_info: u32,
     pub home_button_menu: bool,
@@ -90,12 +89,7 @@ pub struct CoreinitState {
     pub default_allocator_functions: u32,
     /// Function table of `MEMInitAllocatorForExpHeap` (0 until first call).
     pub exp_allocator_functions: u32,
-    /// Slot returned by `__ghs_flock_ptr` (0 until first call).
-    pub ghs_flock: u32,
     pub errno: u32,
-    /// Keys of the 100 per-file locks of `__ghs_flock_create` (0 until first call).
-    #[serde(default)]
-    pub ghs_flock_keys: u32,
     /// Which of the per-file locks are taken.
     #[serde(default)]
     pub ghs_flock_used: [u64; 2],
@@ -421,8 +415,22 @@ pub const EXPORTS: &[HleExport] = &[
 const NOP_POINTER: DataInit = DataInit::FunctionPointer { library: LIBRARY, name: core::NOP.name };
 
 pub const DATA_EXPORTS: &[HleDataExport] = &[
-    HleDataExport { library: LIBRARY, name: "__gh_FOPEN_MAX", init: DataInit::Words(&[20]) },
-    HleDataExport { library: LIBRARY, name: "_iob", init: DataInit::Zeroed(0x1000) },
+    HleDataExport {
+        library: LIBRARY,
+        name: "__gh_FOPEN_MAX",
+        init: DataInit::Fixed(static_data::GHS_FOPEN_MAX),
+    },
+    HleDataExport { library: LIBRARY, name: "_iob", init: DataInit::Fixed(static_data::GHS_IOB) },
+    HleDataExport {
+        library: LIBRARY,
+        name: "environ",
+        init: DataInit::Fixed(static_data::GHS_ENVIRON),
+    },
+    HleDataExport {
+        library: LIBRARY,
+        name: "errno",
+        init: DataInit::Fixed(static_data::GHS_ERRNO),
+    },
     HleDataExport { library: LIBRARY, name: "__cpp_exception_init_ptr", init: NOP_POINTER },
     HleDataExport { library: LIBRARY, name: "__cpp_exception_cleanup_ptr", init: NOP_POINTER },
     HleDataExport { library: LIBRARY, name: "__atexit_cleanup", init: NOP_POINTER },

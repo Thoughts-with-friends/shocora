@@ -22,6 +22,7 @@ use wiiu_memory::GuestPtr;
 
 use super::{
     printf::{self, VarArgs},
+    static_data,
     thread::{Reschedule, ThreadState, Wait, block, sync},
 };
 use crate::{
@@ -35,7 +36,7 @@ const MAX_STRING: u32 = 0x1000;
 /// `OSEnableInterrupts`: returns the previous state, like `OSDisableInterrupts`.
 #[hle_export(lib = "coreinit", name = "OSEnableInterrupts")]
 fn os_enable_interrupts(ctx: &mut HleContext<'_>) -> bool {
-    std::mem::replace(&mut ctx.os.coreinit.interrupts_enabled, true)
+    !std::mem::replace(super::thread::api::interrupts_disabled(ctx), false)
 }
 
 /// As Cemu: only ranges inside 0xE8000000..0xEC000000 count as valid.
@@ -94,36 +95,72 @@ fn os_continue_thread(ctx: &mut HleContext<'_>, thread: u32) {
 
 // ---- Green Hills runtime locks ---------------------------------------------
 
-/// The guest mutex slot itself serves as the lock's key.
+/// As Cemu: the lock is an `OSMutex` taken from the default heap, its address kept in
+/// the slot. r3 is left at the mutex, as Cemu's `OSInitMutex` leaves it.
 #[hle_export(lib = "coreinit", name = "__ghs_mtx_init")]
-fn ghs_mtx_init(ctx: &mut HleContext<'_>, mutex: GuestPtr<u32>) -> Result<(), HleError> {
-    mutex.write(ctx.memory, mutex.address())?;
-    ctx.os.coreinit.threads.mutexes.remove(&mutex.address());
-    Ok(())
+fn ghs_mtx_init(ctx: &mut HleContext<'_>, slot: GuestPtr<u32>) -> Result<u32, HleError> {
+    let mutex = super::mem::exp_api::default_heap_alloc(ctx, static_data::OS_MUTEX_SIZE, 8);
+    slot.write(ctx.memory, mutex)?;
+    if mutex != 0 {
+        sync::init_guest_mutex(ctx, mutex, 0)?;
+    }
+    Ok(mutex)
 }
 
 #[hle_export(lib = "coreinit", name = "__ghs_mtx_dst")]
-fn ghs_mtx_dst(ctx: &mut HleContext<'_>, mutex: u32) {
+fn ghs_mtx_dst(ctx: &mut HleContext<'_>, slot: GuestPtr<u32>) -> Result<(), HleError> {
+    let mutex = slot.read(ctx.memory)?;
     ctx.os.coreinit.threads.mutexes.remove(&mutex);
+    if mutex != 0 {
+        super::mem::exp_api::default_heap_free(ctx, mutex);
+    }
+    slot.write(ctx.memory, 0)?;
+    Ok(())
 }
 
 #[hle_export(lib = "coreinit", name = "__ghs_mtx_lock")]
-fn ghs_mtx_lock(ctx: &mut HleContext<'_>, mutex: u32) {
+fn ghs_mtx_lock(ctx: &mut HleContext<'_>, slot: GuestPtr<u32>) -> Result<(), HleError> {
+    let mutex = slot.read(ctx.memory)?;
     sync::lock(ctx, mutex);
+    sync::sync_guest_mutex(ctx, mutex)
 }
 
 #[hle_export(lib = "coreinit", name = "__ghs_mtx_unlock")]
-fn ghs_mtx_unlock(ctx: &mut HleContext<'_>, mutex: u32) {
+fn ghs_mtx_unlock(ctx: &mut HleContext<'_>, slot: GuestPtr<u32>) -> Result<(), HleError> {
+    let mutex = slot.read(ctx.memory)?;
     sync::unlock(ctx, mutex);
+    sync::sync_guest_mutex(ctx, mutex)
 }
 
-/// Per-`FILE` locks: one slot suffices, `stdio` is never contended here.
+/// The lock slot of a `FILE` in `_iob`, as Cemu: `&_iob_lock[iob - _iob]`.
 #[hle_export(lib = "coreinit", name = "__ghs_flock_ptr")]
-fn ghs_flock_ptr(ctx: &mut HleContext<'_>, _iob: u32) -> u32 {
-    if ctx.os.coreinit.ghs_flock == 0 {
-        ctx.os.coreinit.ghs_flock = ctx.os.registry.allocate_data(4, 4);
+const fn ghs_flock_ptr(_ctx: &mut HleContext<'_>, iob: u32) -> u32 {
+    static_data::GHS_IOB_LOCK + 4 * (iob.wrapping_sub(static_data::GHS_IOB) / 16)
+}
+
+/// Sets up the C runtime's `FILE` table as Cemu's `PrepareGHSRuntime`: `stdin`, `stdout`
+/// and `stderr` with their channels and per-file locks 0 to 2.
+///
+/// # Errors
+/// Fails if the static data block is not mapped.
+pub(crate) fn prepare_ghs_runtime(
+    os: &mut crate::CafeOs,
+    memory: &mut wiiu_memory::Memory,
+) -> Result<(), wiiu_memory::MemoryError> {
+    const FLAG_IN: u32 = 1;
+    const FLAG_OUT: u32 = 2;
+    let channel = |c: u32| c << 18;
+    memory.write_u16(static_data::GHS_FOPEN_MAX, GHS_FOPEN_MAX as u16)?;
+    memory.write_u32(static_data::GHS_ENVIRON, 0)?;
+    memory.write_u32(static_data::GHS_ERRNO, 0)?;
+    // Cemu sets the flags of stdout twice and leaves stderr without FLAG_OUT.
+    let flags = [FLAG_IN | channel(0), FLAG_OUT | channel(1), channel(2)];
+    for (i, flags) in (0_u32..).zip(flags) {
+        memory.write_u32(static_data::GHS_IOB + 16 * i + 12, flags)?;
+        memory.write_u32(static_data::GHS_IOB_LOCK + 4 * i, i)?;
+        os.coreinit.ghs_flock_used[0] |= 1 << i;
     }
-    ctx.os.coreinit.ghs_flock
+    Ok(())
 }
 
 /// Per-file locks, as Cemu's `GHS_FOPEN_MAX`.
@@ -215,14 +252,11 @@ fn get_eh_store_globals_tdeh(ctx: &mut HleContext<'_>) -> u32 {
 }
 
 /// The lock key of per-file lock `index`.
-fn flock_key(ctx: &mut HleContext<'_>, index: u32) -> Option<u32> {
+const fn flock_key(index: u32) -> Option<u32> {
     if index >= GHS_FOPEN_MAX {
         return None;
     }
-    if ctx.os.coreinit.ghs_flock_keys == 0 {
-        ctx.os.coreinit.ghs_flock_keys = ctx.os.registry.allocate_data(4 * GHS_FOPEN_MAX, 4);
-    }
-    Some(ctx.os.coreinit.ghs_flock_keys + 4 * index)
+    Some(static_data::GHS_FLOCK_MUTEXES + static_data::OS_MUTEX_SIZE * index)
 }
 
 /// `__ghs_flock_create(flock)`: takes a free per-file lock and writes its index.
@@ -235,7 +269,7 @@ fn ghs_flock_create(ctx: &mut HleContext<'_>, flock: u32) -> Result<(), HleError
         return Ok(());
     };
     used[index as usize / 64] |= 1 << (index % 64);
-    if let Some(key) = flock_key(ctx, index) {
+    if let Some(key) = flock_key(index) {
         ctx.os.coreinit.threads.mutexes.remove(&key);
     }
     ctx.memory.write_u32(flock, index)?;
@@ -250,17 +284,21 @@ fn ghs_flock_destroy(ctx: &mut HleContext<'_>, index: u32) {
 }
 
 #[hle_export(lib = "coreinit", name = "__ghs_flock_file")]
-fn ghs_flock_file(ctx: &mut HleContext<'_>, index: u32) {
-    if let Some(key) = flock_key(ctx, index) {
+fn ghs_flock_file(ctx: &mut HleContext<'_>, index: u32) -> Result<(), HleError> {
+    if let Some(key) = flock_key(index) {
         sync::lock(ctx, key);
+        sync::sync_guest_mutex(ctx, key)?;
     }
+    Ok(())
 }
 
 #[hle_export(lib = "coreinit", name = "__ghs_funlock_file")]
-fn ghs_funlock_file(ctx: &mut HleContext<'_>, index: u32) {
-    if let Some(key) = flock_key(ctx, index) {
+fn ghs_funlock_file(ctx: &mut HleContext<'_>, index: u32) -> Result<(), HleError> {
+    if let Some(key) = flock_key(index) {
         sync::unlock(ctx, key);
+        sync::sync_guest_mutex(ctx, key)?;
     }
+    Ok(())
 }
 
 // ---- Fibers ----------------------------------------------------------------

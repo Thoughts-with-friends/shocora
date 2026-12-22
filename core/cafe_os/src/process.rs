@@ -156,6 +156,7 @@ impl CafeOs {
         let stack_size = module.stack_size.max(DEFAULT_THREAD_STACK);
         let stack = self.create_threads(memory, stack_size)?;
         let (argc, argv) = self.write_arguments(memory, name)?;
+        crate::coreinit::system::prepare_ghs_runtime(self, memory)?;
 
         // Leave a back-chain slot at the top of the stack.
         let stack_pointer = (stack + stack_size - 0x10) & !0xF;

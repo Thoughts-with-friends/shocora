@@ -331,6 +331,7 @@ impl HleRegistry {
                 slot
             }
             Some(DataInit::Zeroed(size)) => self.allocate_data(size, 16),
+            Some(DataInit::Fixed(address)) => address,
             Some(DataInit::Words(words)) => {
                 #[allow(clippy::cast_possible_truncation)]
                 let slot = self.allocate_data(4 * words.len() as u32, 16);

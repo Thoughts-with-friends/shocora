@@ -120,7 +120,7 @@ const MUTEX_MAGIC: u32 = 0x6D55_7458; // "mUtX"
 /// Writes the owner and lock count of an `OSMutex` to guest memory, as coreinit keeps them
 /// there: titles check `lockCount` before unlocking (Xenoblade Chronicles X skipped the
 /// unlock of a mutex that read as free and deadlocked a worker).
-fn sync_guest_mutex(ctx: &mut HleContext<'_>, mutex: u32) -> Result<(), HleError> {
+pub(crate) fn sync_guest_mutex(ctx: &mut HleContext<'_>, mutex: u32) -> Result<(), HleError> {
     let (owner, count) =
         ctx.os.coreinit.threads.mutexes.get(&mutex).map_or((0, 0), |state| {
             if state.count == 0 { (0, 0) } else { (state.owner, state.count) }
@@ -130,7 +130,11 @@ fn sync_guest_mutex(ctx: &mut HleContext<'_>, mutex: u32) -> Result<(), HleError
     Ok(())
 }
 
-fn init_guest_mutex(ctx: &mut HleContext<'_>, mutex: u32, user_data: u32) -> Result<(), HleError> {
+pub(crate) fn init_guest_mutex(
+    ctx: &mut HleContext<'_>,
+    mutex: u32,
+    user_data: u32,
+) -> Result<(), HleError> {
     reset_lock(ctx, mutex);
     ctx.memory.write_u32(mutex + mutex_field::MAGIC, MUTEX_MAGIC)?;
     ctx.memory.write_u32(mutex + mutex_field::USER_DATA, user_data)?;

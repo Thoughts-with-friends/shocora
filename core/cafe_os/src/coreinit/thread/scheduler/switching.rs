@@ -267,6 +267,15 @@ impl Scheduler {
 
         self.run_counter += 1;
         let counter = self.run_counter;
+        // Loading a thread enables interrupts again (Cemu's `__OSLoadThread`).
+        let next_core = next
+            .and_then(|thread| self.threads.get(&thread))
+            .map_or(current_core, |record| record.context.core_id());
+        for core in [current_core, next_core] {
+            if let Some(disabled) = self.interrupts_disabled.get_mut(core as usize) {
+                *disabled = false;
+            }
+        }
         match next {
             Some(thread) => {
                 if let Some(old) = self.threads.get_mut(&current) {

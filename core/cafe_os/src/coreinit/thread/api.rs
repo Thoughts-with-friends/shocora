@@ -492,17 +492,23 @@ fn os_check_active_threads(ctx: &mut HleContext<'_>) -> u32 {
 /// Returns the previous enable state.
 #[hle_export(lib = "coreinit", name = "OSDisableInterrupts")]
 fn os_disable_interrupts(ctx: &mut HleContext<'_>) -> bool {
-    std::mem::replace(&mut ctx.os.coreinit.interrupts_enabled, false)
+    !std::mem::replace(interrupts_disabled(ctx), true)
+}
+
+/// The interrupt mask of the calling core (see `Scheduler::interrupts_disabled`).
+pub(crate) fn interrupts_disabled<'a>(ctx: &'a mut HleContext<'_>) -> &'a mut bool {
+    let core = (ctx.cpu.core_id() as usize).min(2);
+    &mut ctx.os.coreinit.threads.interrupts_disabled[core]
 }
 
 #[hle_export(lib = "coreinit", name = "OSRestoreInterrupts")]
 fn os_restore_interrupts(ctx: &mut HleContext<'_>, enable: bool) -> bool {
-    std::mem::replace(&mut ctx.os.coreinit.interrupts_enabled, enable)
+    !std::mem::replace(interrupts_disabled(ctx), !enable)
 }
 
 #[hle_export(lib = "coreinit", name = "OSIsInterruptEnabled")]
 fn os_is_interrupt_enabled(ctx: &mut HleContext<'_>) -> bool {
-    ctx.os.coreinit.interrupts_enabled
+    !*interrupts_disabled(ctx)
 }
 
 #[cfg(test)]

@@ -50,6 +50,8 @@ pub enum DataInit {
     Zeroed(u32),
     /// Initial big-endian words.
     Words(&'static [u32]),
+    /// An object at a fixed address, which the library sets up itself.
+    Fixed(u32),
 }
 
 /// A data object exported by an HLE library.
