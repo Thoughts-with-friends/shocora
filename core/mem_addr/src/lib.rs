@@ -9,13 +9,13 @@
 //!  0x0E00_0000 ├───────────────────────┤
 //!              │ HLE    (stubs, OS data│  emulator-owned, not on hardware
 //!  0x1000_0000 ├───────────────────────┤
-//!              │ MEM2   (data, heaps)  │  physical 0x5000_0000
+//!              │ MEM2   (data, heaps)  │
 //!  0x5000_0000 └───────────────────────┘
 //!  0xE000_0000 ┌───────────────────────┐
 //!              │ FOREGROUND (64 MiB)   │  foreground bucket
 //!  0xE400_0000 └───────────────────────┘
 //!  0xF400_0000 ┌───────────────────────┐
-//!              │ MEM1   (32 MiB)       │  physical 0x0000_0000
+//!              │ MEM1   (32 MiB)       │
 //!  0xF600_0000 ├───────────────────────┤
 //!              │ LOADER (RPL metadata) │
 //!  0xF800_0000 ├───────────────────────┤
@@ -23,7 +23,8 @@
 //!  0xFA00_0000 └───────────────────────┘
 //! ```
 //!
-//! Latte and the other devices work on physical addresses; see
+//! Latte and the other devices work on physical addresses, which equal the
+//! effective ones as in Cemu; see
 //! [`effective_to_physical`].
 //!
 //! ## Where this file sits
@@ -120,40 +121,25 @@ pub const OVERLAY_ARENA: Region = Region::new("OVERLAY_ARENA", 0xA000_0000, 0x1C
 pub const GAME_REGIONS: [Region; 9] =
     [TEXT, HLE, MEM2, FOREGROUND, TILING_APERTURE, MEM1, LOADER, SHARED, LOCKED_CACHE];
 
-/// Physical base of MEM2 (the effective base is `MEM2.start`).
-pub const MEM2_PHYSICAL_BASE: u32 = 0x5000_0000;
-
-/// Physical base of MEM1.
-pub const MEM1_PHYSICAL_BASE: u32 = 0x0000_0000;
-
 /// Translates an effective address to the physical address Latte uses.
 ///
-/// Returns `None` for addresses outside MEM1/MEM2 (code, HLE area, ...).
+/// Identity, as in Cemu (`memory_virtualToPhysical` returns its input): the
+/// GPU registers and `OSEffectiveToPhysical` then carry the same values there.
+/// Returns `None` for addresses outside GPU-visible memory (code, HLE area, ...).
 pub const fn effective_to_physical(address: u32) -> Option<u32> {
-    if MEM2.contains(address) {
-        Some(address - MEM2.start + MEM2_PHYSICAL_BASE)
-    } else if MEM1.contains(address) {
-        Some(address - MEM1.start + MEM1_PHYSICAL_BASE)
-    } else if FOREGROUND.contains(address) || OVERLAY_ARENA.contains(address) {
-        // Scan buffers live here; the bucket is not remapped. The overlay
-        // arena is not remapped either: its range collides with no other.
-        Some(address)
-    } else {
-        None
-    }
+    if gpu_visible(address) { Some(address) } else { None }
 }
 
 /// Inverse of [`effective_to_physical`].
 pub const fn physical_to_effective(address: u32) -> Option<u32> {
-    if address >= MEM2_PHYSICAL_BASE && address - MEM2_PHYSICAL_BASE < MEM2.size {
-        Some(address - MEM2_PHYSICAL_BASE + MEM2.start)
-    } else if address < MEM1.size {
-        Some(address + MEM1.start)
-    } else if FOREGROUND.contains(address) || OVERLAY_ARENA.contains(address) {
-        Some(address)
-    } else {
-        None
-    }
+    effective_to_physical(address)
+}
+
+const fn gpu_visible(address: u32) -> bool {
+    MEM2.contains(address)
+        || MEM1.contains(address)
+        || FOREGROUND.contains(address)
+        || OVERLAY_ARENA.contains(address)
 }
 
 #[cfg(test)]

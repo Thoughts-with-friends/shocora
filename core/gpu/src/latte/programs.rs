@@ -36,7 +36,7 @@ impl Latte {
         const VS_STAGE: u32 = resource::VS_TEXTURE;
         const PS_STAGE: u32 = resource::PS_TEXTURE;
 
-        let uniform_blocks = regs.get(config::SQ_CONFIG) & (1 << 8) == 0;
+        let uniform_blocks = regs.get(config::SQ_CONFIG) & (1 << 2) == 0;
         let vs_use = self.vertex_use(vs.0, &vs.1, uniform_blocks);
         let ps_use = self.pixel_use(ps.0, &ps.1, uniform_blocks);
         let attributes = self.fetch_attributes(fetch.0, &fetch.1);
@@ -271,7 +271,7 @@ impl Latte {
                     depth: depth_field,
                     format,
                     tile_mode: tile,
-                    in_mem1: address < wiiu_mem_addr::MEM1.size,
+                    in_mem1: wiiu_mem_addr::MEM1.contains(address),
                 };
                 let overwrite = wiiu_graphic_pack::overwrite_for(&self.sampler_rules, &desc);
                 // As Cemu's samplers: the pack's level replaces the title's anisotropy.

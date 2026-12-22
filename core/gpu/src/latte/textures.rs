@@ -164,7 +164,7 @@ pub(super) fn small_tiled_readback(words: &SurfaceWords) -> Option<crate::tiling
     /// `R16_FLOAT` / `R32_FLOAT`.
     const R16_FLOAT: u32 = 0x806;
     const R32_FLOAT: u32 = 0x80E;
-    let in_mem1 = words.address < 0x0200_0000;
+    let in_mem1 = wiiu_mem_addr::MEM1.contains(words.address);
     let wanted = match words.format {
         R32_FLOAT => words.width == 1 && words.height <= 8,
         R16_FLOAT => words.width <= 16 && words.height <= 8 && !in_mem1,
