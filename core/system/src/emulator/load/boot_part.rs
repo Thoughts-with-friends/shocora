@@ -338,7 +338,8 @@ impl Emulator {
 }
 
 /// `language.txt` and `country.txt` of the language data title, as Cemu makes them: one
-/// quoted code and a comma per line.
+/// quoted code and a comma per line. Lines end in CRLF, as Cemu's text-mode `std::endl`
+/// writes them on Windows.
 /// The vertical blank period of the first pack setting `vsyncFrequency`
 /// (Cemu's `LatteTiming_setCustomVsyncFrequency`). Packs asking for another frequency are
 /// named in `notices` and ignored, as in Cemu.
@@ -365,12 +366,12 @@ pub(super) fn pack_frame_time(
 }
 
 pub(super) fn language_data() -> Result<Overlay, EmuError> {
-    let languages: String = LANGUAGES.iter().map(|code| format!("\"{code}\",\n")).collect();
+    let languages: String = LANGUAGES.iter().map(|code| format!("\"{code}\",\r\n")).collect();
     let last = COUNTRIES.last().map_or(0, |(index, _)| *index);
     let countries: String = (0..=last)
         .map(|index| match COUNTRIES.iter().find(|(i, _)| *i == index) {
-            Some((_, code)) => format!("\"{code}\",\n"),
-            None => "NULL,\n".to_owned(),
+            Some((_, code)) => format!("\"{code}\",\r\n"),
+            None => "NULL,\r\n".to_owned(),
         })
         .collect();
     Ok(Overlay::new().file("/language.txt", languages)?.file("/country.txt", countries)?)

@@ -143,7 +143,15 @@ impl Fsa {
                 0
             }
             Err(_) if creates => {
-                self.vfs.write_at(path, 0, &[])?;
+                if let Err(error) = self.vfs.write_at(path, 0, &[]) {
+                    // A file that cannot be made in a missing directory is "not found", as
+                    // Cemu's host devices report it, not refused.
+                    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    if !parent.is_empty() && self.vfs.metadata(parent).is_err() {
+                        return Err(FsaError::NotFound);
+                    }
+                    return Err(error.into());
+                }
                 0
             }
             Err(error) => return Err(error.into()),
@@ -320,6 +328,8 @@ mod tests {
         assert_eq!(fsa.write_file(f, b"x"), Err(FsaError::PermissionDenied));
         fsa.close_file(f).unwrap();
         assert_eq!(fsa.open_file("/vol/content/none", "r"), Err(FsaError::NotFound));
+        assert_eq!(fsa.open_file("/vol/content/none/new", "w"), Err(FsaError::NotFound));
+        assert_eq!(fsa.open_file("/vol/content/new", "w"), Err(FsaError::PermissionDenied));
 
         let w = fsa.open_file("/vol/save/s.dat", "w").unwrap();
         fsa.write_file(w, b"save").unwrap();
