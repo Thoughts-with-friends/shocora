@@ -41,8 +41,29 @@ fn context_state_list_restores_the_state_it_belongs_to() {
     env.call("gx2", "GX2GetContextStateDisplayList", &[state, list_out, size_out]);
     let list = env.memory.read_u32(list_out).unwrap();
     assert_eq!(list, state + super::CONTEXT_LOAD_LIST);
-    assert_eq!(env.memory.read_u32(size_out).unwrap(), 12);
-    assert_eq!(env.memory.read_u32(list + 8).unwrap(), state);
+    // Cemu's restore list: shadowing on and six LOAD packets, padded to 0x2C0 bytes.
+    assert_eq!(env.memory.read_u32(size_out).unwrap(), 0x2C0);
+    assert_eq!(env.memory.read_u32(list + 4).unwrap(), 0x8000_0077);
+    assert_eq!(env.memory.read_u32(list + 16).unwrap(), crate::gx2::physical(state));
+}
+
+/// Pass: a register set while a context is current comes back when that context is set
+/// again, and not in another context.
+#[test]
+fn context_states_keep_the_registers_set_in_them() {
+    use wiiu_gpu::regs::context::VGT_MULTI_PRIM_IB_RESET_INDX as RESET_INDEX;
+    let mut env = TestEnv::new();
+    let (first, second) = (SCRATCH + 0x1_0000, SCRATCH + 0x2_0000);
+    env.call("gx2", "GX2SetupContextStateEx", &[first, 0]);
+    env.call("gx2", "GX2SetupContextStateEx", &[second, 0]);
+    env.call("gx2", "GX2SetContextState", &[first]);
+    env.call("gx2", "GX2SetPrimitiveRestartIndex", &[7]);
+    env.call("gx2", "GX2SetContextState", &[second]);
+    env.call("gx2", "GX2DrawDone", &[]);
+    assert_ne!(env.gpu.registers().get(RESET_INDEX), 7);
+    env.call("gx2", "GX2SetContextState", &[first]);
+    env.call("gx2", "GX2DrawDone", &[]);
+    assert_eq!(env.gpu.registers().get(RESET_INDEX), 7);
 }
 
 #[test]

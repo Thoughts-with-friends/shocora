@@ -168,7 +168,24 @@ pub struct CommandProcessor {
     instances: u32,
     contexts: HashMap<u32, SavedContext>,
     current_context: u32,
+    /// `CONTEXT_CONTROL`'s first word: `SHADOWING_ON` makes register writes reach their shadow.
+    #[serde(default)]
+    context_control: u32,
+    /// Guest address each register's shadow lives at (0: none), as Cemu's
+    /// `contextRegisterShadowAddr`. Empty until the first `LOAD_*` packet.
+    #[serde(default)]
+    shadow: Vec<u32>,
+    /// Render targets of each context, keyed by its context-register shadow area: core tracks
+    /// targets apart from the registers, so a context switch swaps them too.
+    #[serde(default)]
+    context_targets: HashMap<u32, ([SurfaceWords; 8], SurfaceWords)>,
+    /// Context-register shadow area loaded last, 0 while shadowing is off.
+    #[serde(default)]
+    shadow_context: u32,
 }
+
+/// `CONTEXT_CONTROL` word that turns register shadowing on.
+const SHADOWING_ON: u32 = 0x8000_0077;
 
 fn translate(physical: u32) -> Result<u32, GpuError> {
     wiiu_mem_addr::physical_to_effective(physical).ok_or(GpuError::BadPhysicalAddress(physical))
@@ -217,17 +234,77 @@ impl CommandProcessor {
         &mut self,
         space: u32,
         body: &[u32],
-        memory: &Memory,
+        ctx: &mut CpContext<'_>,
     ) -> Result<(), GpuError> {
         let [address, _wait_for_idle, runs @ ..] = body else { return Ok(()) };
         let mut shadow = translate(address & !3)?;
+        if space == base::CONTEXT {
+            self.switch_context_targets(shadow, ctx);
+        }
+        if self.shadow.is_empty() {
+            self.shadow = vec![0; crate::regs::REGISTER_COUNT];
+        }
         for &[offset, count] in runs.as_chunks::<2>().0 {
             let mut bytes = vec![0_u8; count as usize * 4];
-            memory.read_bytes(shadow, &mut bytes)?;
+            ctx.memory.read_bytes(shadow, &mut bytes)?;
             let values: Vec<u32> =
                 bytes.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b)).collect();
-            self.regs.set_range(space + offset, &values);
+            let start = space + offset;
+            self.regs.set_range(start, &values);
+            for i in 0..count {
+                if let Some(slot) = self.shadow.get_mut((start + i) as usize) {
+                    *slot = shadow.wrapping_add(4 * i);
+                }
+            }
             shadow = shadow.wrapping_add(count * 4);
+        }
+        Ok(())
+    }
+
+    /// `CONTEXT_CONTROL`, as Cemu's `LatteCP_itContextControl`. Turning shadowing off leaves
+    /// the current context: targets set from now on belong to none.
+    fn context_control(&mut self, body: &[u32], ctx: &mut CpContext<'_>) {
+        let Some(&control) = body.first() else { return };
+        self.context_control = control;
+        if control != SHADOWING_ON {
+            self.switch_context_targets(0, ctx);
+        }
+    }
+
+    /// Saves the render targets of the context left and brings back those of `shadow`'s.
+    fn switch_context_targets(&mut self, shadow: u32, ctx: &mut CpContext<'_>) {
+        if shadow == self.shadow_context {
+            return;
+        }
+        if self.shadow_context != 0 {
+            self.context_targets
+                .insert(self.shadow_context, (ctx.latte.color_targets, ctx.latte.depth_target));
+        }
+        if let Some((color, depth)) = self.context_targets.get(&shadow) {
+            ctx.latte.color_targets = *color;
+            ctx.latte.depth_target = *depth;
+        }
+        self.shadow_context = shadow;
+    }
+
+    /// `SET_*` registers; with shadowing on, also into their shadow, as Cemu's
+    /// `LatteCP_itSetRegistersGeneric`.
+    fn set_shadowed_registers(
+        &mut self,
+        space: u32,
+        body: &[u32],
+        memory: &mut Memory,
+    ) -> Result<(), GpuError> {
+        let [offset, values @ ..] = body else { return Ok(()) };
+        let start = space + offset;
+        self.regs.set_range(start, values);
+        if self.context_control == SHADOWING_ON && !self.shadow.is_empty() {
+            for (i, value) in values.iter().enumerate() {
+                let address = self.shadow.get(start as usize + i).copied().unwrap_or(0);
+                if address != 0 {
+                    memory.write_u32(address, *value)?;
+                }
+            }
         }
         Ok(())
     }
@@ -309,8 +386,8 @@ impl CommandProcessor {
         depth: u32,
     ) -> Result<(), GpuError> {
         match op {
+            opcode::CONTEXT_CONTROL => self.context_control(body, ctx),
             opcode::NOP
-            | opcode::CONTEXT_CONTROL
             | opcode::SURFACE_SYNC
             | opcode::EVENT_WRITE
             | opcode::SET_PREDICATION
@@ -330,22 +407,30 @@ impl CommandProcessor {
                     end_occlusion_query(ctx.memory, *query)?;
                 }
             }
-            opcode::SET_CONFIG_REG => self.set_registers(base::CONFIG, body),
-            opcode::SET_CONTEXT_REG | opcode::SET_ALL_CONTEXTS => {
-                self.set_registers(base::CONTEXT, body);
+            opcode::SET_CONFIG_REG => {
+                self.set_shadowed_registers(base::CONFIG, body, ctx.memory)?;
             }
-            opcode::LOAD_CONFIG_REG => self.load_registers(base::CONFIG, body, ctx.memory)?,
-            opcode::LOAD_CONTEXT_REG => self.load_registers(base::CONTEXT, body, ctx.memory)?,
-            opcode::LOAD_ALU_CONST => self.load_registers(base::ALU_CONST, body, ctx.memory)?,
-            opcode::LOAD_LOOP_CONST => self.load_registers(base::LOOP_CONST, body, ctx.memory)?,
-            opcode::LOAD_RESOURCE => self.load_registers(base::RESOURCE, body, ctx.memory)?,
-            opcode::LOAD_SAMPLER => self.load_registers(base::SAMPLER, body, ctx.memory)?,
-            opcode::SET_ALU_CONST => self.set_registers(base::ALU_CONST, body),
+            opcode::SET_CONTEXT_REG | opcode::SET_ALL_CONTEXTS => {
+                self.set_shadowed_registers(base::CONTEXT, body, ctx.memory)?;
+            }
+            opcode::LOAD_CONFIG_REG => self.load_registers(base::CONFIG, body, ctx)?,
+            opcode::LOAD_CONTEXT_REG => self.load_registers(base::CONTEXT, body, ctx)?,
+            opcode::LOAD_ALU_CONST => self.load_registers(base::ALU_CONST, body, ctx)?,
+            opcode::LOAD_LOOP_CONST => self.load_registers(base::LOOP_CONST, body, ctx)?,
+            opcode::LOAD_RESOURCE => self.load_registers(base::RESOURCE, body, ctx)?,
+            opcode::LOAD_SAMPLER => self.load_registers(base::SAMPLER, body, ctx)?,
+            opcode::SET_ALU_CONST => {
+                self.set_shadowed_registers(base::ALU_CONST, body, ctx.memory)?;
+            }
             opcode::SET_BOOL_CONST => self.set_registers(base::BOOL_CONST, body),
             opcode::SET_LOOP_CONST => self.set_registers(base::LOOP_CONST, body),
-            opcode::SET_RESOURCE => self.set_registers(base::RESOURCE, body),
-            opcode::SET_SAMPLER => self.set_registers(base::SAMPLER, body),
-            opcode::SET_CTL_CONST => self.set_registers(base::CTL_CONST, body),
+            opcode::SET_RESOURCE => {
+                self.set_shadowed_registers(base::RESOURCE, body, ctx.memory)?;
+            }
+            opcode::SET_SAMPLER => self.set_shadowed_registers(base::SAMPLER, body, ctx.memory)?,
+            opcode::SET_CTL_CONST => {
+                self.set_shadowed_registers(base::CTL_CONST, body, ctx.memory)?;
+            }
             opcode::INDIRECT_BUFFER => {
                 if depth >= MAX_INDIRECT_DEPTH {
                     return Err(GpuError::IndirectTooDeep(MAX_INDIRECT_DEPTH));
