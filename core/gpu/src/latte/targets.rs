@@ -406,8 +406,8 @@ pub type TargetRegs = [u32; 4];
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 pub struct TargetEntries {
     /// By the guest address right after the last register write of the binding call in
-    /// its display list: `(slot, surface)`, slot 8 being the depth target.
-    by_end: HashMap<u32, (u8, SurfaceWords)>,
+    /// its display list: `(slot, registers, surface)`, slot 8 being the depth target.
+    by_end: HashMap<u32, (u8, TargetRegs, SurfaceWords)>,
     /// By `(depth, registers)`, for lists the title copied elsewhere.
     by_regs: HashMap<(bool, TargetRegs), SurfaceWords>,
 }
@@ -431,7 +431,7 @@ impl TargetTable {
     /// end at guest address `end`.
     pub fn insert(&self, slot: u8, regs: TargetRegs, end: u32, surface: SurfaceWords) {
         let mut table = self.lock();
-        table.by_end.insert(end, (slot, surface));
+        table.by_end.insert(end, (slot, regs, surface));
         table.by_regs.insert((slot == 8, regs), surface);
     }
 
@@ -440,8 +440,8 @@ impl TargetTable {
         self.lock().by_end.is_empty()
     }
 
-    /// The target bound by the register writes ending at `end`.
-    pub fn at(&self, end: u32) -> Option<(u8, SurfaceWords)> {
+    /// The target bound by the register writes ending at `end`, with the registers it set.
+    pub fn at(&self, end: u32) -> Option<(u8, TargetRegs, SurfaceWords)> {
         self.lock().by_end.get(&end).copied()
     }
 
@@ -490,8 +490,16 @@ impl Latte {
         if self.targets.is_empty() {
             return;
         }
-        if let Some((slot, surface)) = self.targets.at(end) {
-            self.set_target(regs, usize::from(slot), surface);
+        // Display list memory is reused: an entry counts only while the slot's registers
+        // hold what the binding call wrote, not for other writes ending at the same place.
+        if let Some((slot, filed, surface)) = self.targets.at(end) {
+            let current = match slot {
+                0..=7 => color_target_regs(regs, u32::from(slot)),
+                _ => depth_target_regs(regs),
+            };
+            if current == filed {
+                self.set_target(regs, usize::from(slot), surface);
+            }
         }
     }
 
