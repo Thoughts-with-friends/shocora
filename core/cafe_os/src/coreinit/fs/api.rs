@@ -157,9 +157,8 @@ fn fs_open_file(
     let mode = ctx.memory.read_c_string(mode.address(), 16)?;
     log::trace!("FSOpenFile({file}, {mode})");
     let result = ctx.iosu.fsa.open_file(&file, &mode);
-    if let Ok(handle) = result {
-        handle_out.write(ctx.memory, handle)?;
-    }
+    // As Cemu: a failed open leaves -1 in the handle.
+    handle_out.write(ctx.memory, *result.as_ref().unwrap_or(&u32::MAX))?;
     Ok(finish(result.map(|_| status::OK), "FSOpenFile", &file))
 }
 
@@ -353,7 +352,11 @@ fn fs_get_stat_file(
     stat_out: GuestPtr<u8>,
     _error_mask: u32,
 ) -> Result<i32, HleError> {
-    let result = ctx.iosu.fsa.file_info(handle);
+    // An unknown handle is "not found" in Cemu's IOSU.
+    let result = ctx.iosu.fsa.file_info(handle).map_err(|error| match error {
+        FsaError::InvalidHandle => FsaError::NotFound,
+        other => other,
+    });
     if let Ok((_, size)) = result {
         write_stat(
             ctx.memory,
@@ -393,9 +396,8 @@ fn fs_open_dir(
 ) -> Result<i32, HleError> {
     let dir = path(ctx, client, raw_path)?;
     let result = ctx.iosu.fsa.open_dir(&dir);
-    if let Ok(handle) = result {
-        handle_out.write(ctx.memory, handle)?;
-    }
+    // As Cemu: a failed open leaves -1 in the handle.
+    handle_out.write(ctx.memory, *result.as_ref().unwrap_or(&u32::MAX))?;
     Ok(finish(result.map(|_| status::OK), "FSOpenDir", &dir))
 }
 

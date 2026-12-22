@@ -117,9 +117,8 @@ pub(super) fn open_file(
 ) -> Result<i32, HleError> {
     let mode = ctx.memory.read_c_string(mode.address(), 16)?;
     let result = ctx.iosu.fsa.open_file(file, &mode);
-    if let Ok(handle) = result {
-        handle_out.write(ctx.memory, handle)?;
-    }
+    // As Cemu: a failed open leaves -1 in the handle.
+    handle_out.write(ctx.memory, *result.as_ref().unwrap_or(&u32::MAX))?;
     Ok(finish(result.map(|_| status::OK), "SAVEOpenFile", file))
 }
 
@@ -161,9 +160,8 @@ pub(super) fn open_dir(
     handle_out: GuestPtr<u32>,
 ) -> Result<i32, HleError> {
     let result = ctx.iosu.fsa.open_dir(dir);
-    if let Ok(handle) = result {
-        handle_out.write(ctx.memory, handle)?;
-    }
+    // As Cemu: a failed open leaves -1 in the handle.
+    handle_out.write(ctx.memory, *result.as_ref().unwrap_or(&u32::MAX))?;
     Ok(finish(result.map(|_| status::OK), "SAVEOpenDir", dir))
 }
 
