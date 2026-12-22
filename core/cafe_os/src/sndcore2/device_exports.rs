@@ -70,12 +70,13 @@ pub(super) fn ax_get_device_upsample_stage(
 pub(super) fn ax_set_aux_return_volume(
     ctx: &mut HleContext<'_>,
     device: u32,
-    _index: u32,
+    index: u32,
     bus: u32,
     volume: u16,
 ) -> i32 {
-    if device > DEV_DRC {
-        return -1;
+    let valid = super::ax_state::valid_device(device, index);
+    if valid != 0 {
+        return valid;
     }
     if bus >= AUX_BUSES {
         return -5;

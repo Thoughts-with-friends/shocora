@@ -164,6 +164,20 @@ pub(super) fn ax_register_frame_callback(ctx: &mut HleContext<'_>, function: u32
 }
 
 /// Aux effects are never called: the signal stays dry.
+/// Cemu's `AXIsValidDevice`: 0, or -2 for a bad index of the TV or the GamePads, or -1
+/// for any other device (the remotes too: Cemu checks the TV twice instead of them).
+pub(super) const fn valid_device(device: u32, index: u32) -> i32 {
+    match device {
+        0 if index != 0 => -2,
+        1 if index > 1 => -2,
+        0 | 1 => 0,
+        _ => -1,
+    }
+}
+
+/// Number of aux buses (A, B, C) per device.
+const AUX_BUS_COUNT: u32 = 3;
+
 #[hle_export(lib = "sndcore2", name = "AXRegisterAuxCallback")]
 pub(super) fn ax_register_aux_callback(
     ctx: &mut HleContext<'_>,
@@ -173,6 +187,13 @@ pub(super) fn ax_register_aux_callback(
     function: u32,
     context: u32,
 ) -> i32 {
+    let valid = valid_device(device, id);
+    if valid != 0 {
+        return valid;
+    }
+    if bus >= AUX_BUS_COUNT {
+        return -5;
+    }
     ctx.os.ax.aux_callbacks.insert((device << 16) | (id << 8) | bus, (function, context));
     0
 }
@@ -186,6 +207,13 @@ pub(super) fn ax_get_aux_callback(
     function: u32,
     context: u32,
 ) -> Result<i32, HleError> {
+    let valid = valid_device(device, id);
+    if valid != 0 {
+        return Ok(valid);
+    }
+    if bus >= AUX_BUS_COUNT {
+        return Ok(-5);
+    }
     let (f, c) =
         ctx.os.ax.aux_callbacks.get(&((device << 16) | (id << 8) | bus)).copied().unwrap_or((0, 0));
     ctx.memory.write_u32(function, f)?;
