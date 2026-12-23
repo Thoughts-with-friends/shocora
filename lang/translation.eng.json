@@ -247,5 +247,10 @@
   "status.item_title": "Title name",
   "status.item_instructions": "Instructions run",
   "status.item_netplay": "Netplay",
-  "status.item_api": "Graphics API"
+  "status.item_api": "Graphics API",
+  "mods.title": "Mod commands",
+  "mods.filter": "Search (name or internal name)",
+  "mods.send": "Send",
+  "mods.sent": "Sent: {label}",
+  "mods.none": "No enabled graphic pack has a mod_commands.txt."
 }

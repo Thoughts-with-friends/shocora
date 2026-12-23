@@ -27,6 +27,7 @@ mod input;
 mod keyboard;
 mod library;
 mod menu;
+mod mod_commands;
 mod motion;
 mod netplay_ui;
 mod screens;
@@ -34,6 +35,7 @@ mod settings;
 mod status_bar;
 use cheats::*;
 use graphic_packs::PackWindow;
+use mod_commands::ModCommandWindow;
 use motion::MotionInput;
 use screens::*;
 use settings::*;
@@ -111,6 +113,8 @@ pub struct ShocoraApp {
     keyboard_edit: Option<String>,
     /// Translations of graphic pack descriptions asked for.
     translator: shocora_gui_common::translate::Translator,
+    /// The mod command window (F10), while it is open.
+    mod_commands: Option<ModCommandWindow>,
 }
 
 impl ShocoraApp {
@@ -172,6 +176,7 @@ impl ShocoraApp {
             title_id: None,
             keyboard_text: None,
             keyboard_edit: None,
+            mod_commands: None,
             translator: shocora_gui_common::translate::Translator::default(),
             volume,
             cheats_path: None,
@@ -345,6 +350,7 @@ impl eframe::App for ShocoraApp {
         self.gamepad_window(&ctx, in_menu);
         self.poll_input(&ctx);
         fullscreen_hotkeys(&ctx);
+        self.mod_command_hotkey(&ctx);
         self.remember_window_size(&ctx);
         // Full screen while a title runs: nothing but its pictures.
         if is_fullscreen(&ctx) && !in_menu {
@@ -358,6 +364,7 @@ impl eframe::App for ShocoraApp {
             self.cheat_window(&ctx);
             self.graphic_pack_window(&ctx);
             self.settings_window(&ctx);
+            self.mod_command_window(&ctx);
             return;
         }
 
@@ -391,6 +398,7 @@ impl eframe::App for ShocoraApp {
         self.cheat_window(ui.ctx());
         self.graphic_pack_window(ui.ctx());
         self.settings_window(ui.ctx());
+        self.mod_command_window(ui.ctx());
         self.launcher.paint_transition(ui.ctx());
     }
 }

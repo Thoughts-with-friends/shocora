@@ -40,6 +40,8 @@ pub(super) struct PatchState {
     pub module: Option<ModuleInfo>,
     /// Address and original bytes of every write, in the order written.
     backups: Vec<(u32, Vec<u8>)>,
+    /// Applied groups with a code cave: name, start and size of the cave.
+    caves: Vec<(String, u32, u32)>,
 }
 
 impl PatchState {
@@ -52,6 +54,7 @@ impl PatchState {
                 sections: module.sections.clone(),
             }),
             backups: Vec::new(),
+            caves: Vec::new(),
         }
     }
 }
@@ -103,8 +106,40 @@ impl PatchHost for Host<'_> {
 }
 
 impl Emulator {
+    /// Writes `words` into the code cave of the applied patch group `group`, from `offset`
+    /// on. Mods keep a mailbox there that the game code reads; this is how the host fills it.
+    /// The words are written last to first, so a mod that polls the first word sees the
+    /// others complete. Fails if no applied group has that name or the words leave its cave.
+    pub fn write_patch_cave(
+        &mut self,
+        group: &str,
+        offset: u32,
+        words: &[u32],
+    ) -> Result<(), String> {
+        let &(_, start, size) = self
+            .patches
+            .caves
+            .iter()
+            .find(|(name, _, _)| name == group)
+            .ok_or_else(|| format!("no applied patch group {group} with a code cave"))?;
+        #[allow(clippy::cast_possible_truncation)]
+        let length = (words.len() as u32).saturating_mul(4);
+        if offset.checked_add(length).is_none_or(|end| end > size) {
+            return Err(format!("{length} bytes at {offset:#x} leave the code cave of {group}"));
+        }
+        for (index, word) in words.iter().enumerate().rev() {
+            #[allow(clippy::cast_possible_truncation)]
+            let address = start + offset + 4 * index as u32;
+            self.memory
+                .write_bytes(address, &word.to_be_bytes())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Puts back the bytes the patches replaced.
     pub(super) fn undo_patches(&mut self) {
+        self.patches.caves.clear();
         for (address, original) in std::mem::take(&mut self.patches.backups).into_iter().rev() {
             if let Err(error) = self.memory.write_bytes(address, &original) {
                 log::warn!("graphic pack patch at {address:#010x} not undone: {error}");
@@ -155,6 +190,11 @@ impl Emulator {
                         pack.name,
                         names.join(", ")
                     ));
+                    for (name, cave) in &applied.groups {
+                        if let Some((start, size)) = *cave {
+                            self.patches.caves.push((name.clone(), start, size));
+                        }
+                    }
                     writes.extend(applied.writes);
                     callbacks.extend(applied.entry_callbacks);
                 }

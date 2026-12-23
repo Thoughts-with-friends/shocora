@@ -75,6 +75,13 @@ pub enum ConsoleCommand {
         dir: PathBuf,
         packs: wiiu_graphic_pack::PackSettings,
     },
+    /// Words for the mailbox of a mod: written into the code cave of the applied patch group
+    /// `group`, from byte `offset` on.
+    PatchCave {
+        group: String,
+        offset: u32,
+        words: Vec<u32>,
+    },
 }
 
 /// State published by the emulation thread.
@@ -358,6 +365,11 @@ impl EmuThread {
             ConsoleCommand::FontsDir(dir) => self.emulator.config.fonts_dir = dir,
             ConsoleCommand::KeyboardText { text, decide } => {
                 self.emulator.set_keyboard_text(&text, decide);
+            }
+            ConsoleCommand::PatchCave { group, offset, words } => {
+                if let Err(error) = self.emulator.write_patch_cave(&group, offset, &words) {
+                    log::warn!("mod mailbox: {error}");
+                }
             }
             ConsoleCommand::GraphicPacks { dir, packs } => {
                 if let Err(error) = self.emulator.set_graphic_packs(dir, packs) {

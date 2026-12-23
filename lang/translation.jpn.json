@@ -247,5 +247,10 @@
   "status.item_title": "タイトル名",
   "status.item_instructions": "実行命令数",
   "status.item_netplay": "ネットプレイ",
-  "status.item_api": "グラフィックス API"
+  "status.item_api": "グラフィックス API",
+  "mods.title": "Mod コマンド",
+  "mods.filter": "検索（日本語・英語・内部名）",
+  "mods.send": "送る",
+  "mods.sent": "送った: {label}",
+  "mods.none": "mod_commands.txt を持つ有効なグラフィックパックがない。"
 }

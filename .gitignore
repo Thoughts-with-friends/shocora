@@ -17,6 +17,8 @@
 /cheats/
 /states/
 save/
+# Local title mods (game files and patches derived from ROMs).
+/mods/
 
 # Documents
 docs/design/

@@ -240,9 +240,11 @@ fn vpad_init(_ctx: &mut HleContext<'_>) {}
 
 /// `SHOCORA_PRESS_A_READS=n` presses A for n `VPADRead` calls, releases it for n, and so on:
 /// input that follows the guest rather than host time, like the Cemu trace build's
-/// `CEMU_PRESS_A`, so both runs see the same presses.
+/// `CEMU_PRESS_A`, so both runs see the same presses. `SHOCORA_PRESS_A_UNTIL=n` stops after
+/// n reads, so that later scripted presses (`SHOCORA_PRESS`) are not undone by A.
 fn scripted_a() -> u32 {
     static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static UNTIL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let period = *PERIOD.get_or_init(|| {
         std::env::var("SHOCORA_PRESS_A_READS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
@@ -251,6 +253,12 @@ fn scripted_a() -> u32 {
         return 0;
     }
     let read = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let until = *UNTIL.get_or_init(|| {
+        std::env::var("SHOCORA_PRESS_A_UNTIL").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX)
+    });
+    if read >= until {
+        return 0;
+    }
     if (read / period).is_multiple_of(2) { wiiu_peripherals::VpadButtons::A.bits() } else { 0 }
 }
 
