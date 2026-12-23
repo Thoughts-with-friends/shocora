@@ -142,7 +142,7 @@ pub struct LatteRenderer {
     /// Draws that read what they draw to, one after another (decals over a G-buffer), share
     /// one copy: only a draw that does not read the surface makes the next copy necessary.
     /// Saves a copy and a render pass per such draw; a draw no longer sees the ones just
-    /// before it in the same run. `SHOCORA_FAST_FEEDBACK` (experiment).
+    /// before it in the same run. On unless `SHOCORA_EXACT_FEEDBACK` is set (BotW field: 15 -> 17 fps).
     fast_feedback: bool,
     /// Attachments larger than the pass (a depth buffer 768x624 under a 768x620 picture,
     /// as Xenoblade Chronicles X has) are drawn into a surface of the pass's size, which
@@ -384,7 +384,7 @@ impl LatteRenderer {
             dummy_textures: HashMap::default(),
             feedback_copies: HashMap::default(),
             feedback_sync: HashMap::default(),
-            fast_feedback: std::env::var_os("SHOCORA_FAST_FEEDBACK").is_some(),
+            fast_feedback: std::env::var_os("SHOCORA_EXACT_FEEDBACK").is_none(),
             aliases: HashMap::default(),
             readbacks_recorded: Vec::new(),
             readbacks_in_flight: Vec::new(),
