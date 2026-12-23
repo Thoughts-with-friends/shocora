@@ -472,16 +472,20 @@ impl Latte {
     /// Sets target `slot` (8: depth) from a packet of the command buffer, which carries
     /// the surface: it holds while the slot's registers stay as they are now.
     pub fn set_target(&mut self, regs: &RegisterFile, slot: usize, surface: SurfaceWords) {
-        match slot {
+        let key = match slot {
             0..=7 => {
                 self.color_targets[slot] = surface;
-                self.announced[slot] = Some(color_target_regs(regs, slot as u32));
+                color_target_regs(regs, slot as u32)
             }
             _ => {
                 self.depth_target = surface;
-                self.announced[8] = Some(depth_target_regs(regs));
+                depth_target_regs(regs)
             }
-        }
+        };
+        self.announced[slot.min(8)] = Some(key);
+        // Registers restored later (a context state load, a list copied elsewhere) must
+        // find this surface again, whichever path bound it first.
+        self.targets.lock().by_regs.insert((slot >= 8, key), surface);
     }
 
     /// Sets the target the register writes ending at guest address `end` bound, if
@@ -512,6 +516,7 @@ impl Latte {
             if self.announced[slot] != Some(key) {
                 if let Some(surface) = table.by_regs.get(&(false, key)) {
                     self.color_targets[slot] = *surface;
+                    self.announced[slot] = Some(key);
                 }
             }
         }
@@ -519,6 +524,7 @@ impl Latte {
         if self.announced[8] != Some(key) {
             if let Some(surface) = table.by_regs.get(&(true, key)) {
                 self.depth_target = *surface;
+                self.announced[8] = Some(key);
             }
         }
     }
