@@ -6,7 +6,7 @@
 //! `SHOCORA_JIT_MAP` file (set it as well); other addresses after the host function.
 //! Samples that stopped in the system (a blocking wait, mostly) are also listed by the host
 //! functions that called it, so a wait for a lock reads differently from a wait for a core.
-//! `SHOCORA_SAMPLE_THREAD=render` samples the render thread instead.
+//! `SHOCORA_SAMPLE_THREAD=render` samples the render thread instead, `gpu` the command processor.
 
 use std::{
     collections::HashMap,
@@ -66,6 +66,54 @@ mod os {
     unsafe impl Send for Thread {}
 
     impl Thread {
+        /// The thread of this process named `name` (`std::thread::Builder::name`).
+        pub fn named(name: &str) -> Option<Self> {
+            use windows_sys::Win32::System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                    Thread32Next,
+                },
+                Threading::{
+                    GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_ALL_ACCESS,
+                },
+            };
+            let wanted: Vec<u16> = name.encode_utf16().collect();
+            // SAFETY: a snapshot of this process's threads, walked with a sized entry; every
+            // handle opened is closed unless it is the one returned.
+            unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snapshot.is_null() || snapshot as isize == -1 {
+                    return None;
+                }
+                let mut entry: THREADENTRY32 = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                let mut found = None;
+                let mut more = Thread32First(snapshot, &mut entry) != 0;
+                while more && found.is_none() {
+                    if entry.th32OwnerProcessID == GetCurrentProcessId() {
+                        let handle = OpenThread(THREAD_ALL_ACCESS, 0, entry.th32ThreadID);
+                        if !handle.is_null() {
+                            let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+                            let mut matches = false;
+                            if GetThreadDescription(handle, &mut text) >= 0 && !text.is_null() {
+                                let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+                                matches = std::slice::from_raw_parts(text, len) == wanted;
+                                windows_sys::Win32::Foundation::LocalFree(text.cast());
+                            }
+                            if matches {
+                                found = Some(Self(handle));
+                            } else {
+                                CloseHandle(handle);
+                            }
+                        }
+                    }
+                    more = Thread32Next(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+                found
+            }
+        }
+
         pub fn current() -> Option<Self> {
             // SAFETY: the pseudo handle of the calling thread.
             unsafe { Self::copy(GetCurrentThread()) }
@@ -173,7 +221,10 @@ impl Sampler {
     #[cfg(windows)]
     pub fn start(thread: Option<&std::thread::JoinHandle<()>>) -> Option<Self> {
         use std::os::windows::io::AsRawHandle as _;
+        // `SHOCORA_SAMPLE_THREAD=gpu`: the command processor's thread.
+        let named = std::env::var("SHOCORA_SAMPLE_THREAD").is_ok_and(|t| t == "gpu");
         let thread = match thread {
+            _ if named => os::Thread::named("shocora gpu")?,
             // SAFETY: a join handle holds a valid handle of its thread.
             Some(thread) => unsafe { os::Thread::copy(thread.as_raw_handle()) }?,
             None => os::Thread::current()?,
