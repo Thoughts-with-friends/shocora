@@ -46,7 +46,7 @@
 //! * `SHOCORA_RESET_AT=frame`: reboots the title at that frame, like the GUI's Reset.
 //! * `SHOCORA_TOUCH="frame,x,y,frames"`: touches the GamePad's screen (854 x 480 pixels).
 //! * `SHOCORA_MIN_SWAP_INTERVAL=n`: at least `n` vertical blanks per flip (2 caps at 30 fps).
-//! * `SHOCORA_SPEED=0.5|2|3|4`: how fast the title runs.
+//! * `SHOCORA_SPEED=0.5|2|3|4|8`: how fast the title runs.
 //! * `SHOCORA_NORMAL_SPEED_AT=frame`: back to normal speed at that frame (after `SHOCORA_SPEED`).
 //! * `SHOCORA_RES=n`: draws the title's pictures `n` times larger, up to 10240 wide.
 //! * `SHOCORA_BACKGROUND_SHADERS`: compiles shaders in the background, as the GUI does.
@@ -557,6 +557,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("2") => GameSpeed::Double,
         Ok("3") => GameSpeed::Triple,
         Ok("4") => GameSpeed::Quadruple,
+        Ok("8") => GameSpeed::Octuple,
         _ => GameSpeed::Normal,
     });
 

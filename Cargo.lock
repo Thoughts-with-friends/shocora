@@ -5355,6 +5355,7 @@ dependencies = [
  "wiiu_interrupt",
  "wiiu_mem_addr",
  "wiiu_memory",
+ "wiiu_peripherals",
  "xxhash-rust",
 ]
 

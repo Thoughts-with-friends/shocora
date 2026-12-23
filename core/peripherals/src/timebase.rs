@@ -47,6 +47,8 @@ pub enum GameSpeed {
     Double,
     Triple,
     Quadruple,
+    /// Debugging only (`SHOCORA_SPEED=8`): not offered in the GUI.
+    Octuple,
 }
 
 impl GameSpeed {
@@ -61,7 +63,7 @@ impl GameSpeed {
             Self::Normal => Self::Double,
             Self::Double => Self::Triple,
             Self::Triple => Self::Quadruple,
-            Self::Quadruple => Self::Half,
+            Self::Quadruple | Self::Octuple => Self::Half,
             Self::Half => Self::Normal,
         }
     }
@@ -74,6 +76,7 @@ impl GameSpeed {
             Self::Double => 4,
             Self::Triple => 6,
             Self::Quadruple => 8,
+            Self::Octuple => 16,
         }
     }
 
@@ -84,8 +87,42 @@ impl GameSpeed {
             Self::Double => "2x",
             Self::Triple => "3x",
             Self::Quadruple => "4x",
+            Self::Octuple => "8x",
         }
     }
+}
+
+/// A command buffer the GPU thread works on for longer than this is stuck (a shader
+/// compiled, a readback waited for): the rest of that time counts as a stall.
+const STALL_GRACE: Duration = Duration::from_millis(50);
+
+/// Host time the GPU thread was stuck so far, and since when it works on its current
+/// command buffer.
+static GPU_STALL: std::sync::Mutex<(Duration, Option<Instant>)> =
+    std::sync::Mutex::new((Duration::ZERO, None));
+
+fn gpu_stall_lock() -> std::sync::MutexGuard<'static, (Duration, Option<Instant>)> {
+    GPU_STALL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The GPU thread starts (`true`) or ends (`false`) a command buffer.
+///
+/// Above normal speed, guest time runs at normal speed while the GPU is stuck: a hitch of
+/// the host (a shader compiled) would otherwise last eight times as long for the title, and
+/// Xenoblade Chronicles X takes a GPU that long behind for hung, resets it and stops.
+pub fn gpu_busy(busy: bool) {
+    let mut stall = gpu_stall_lock();
+    if busy {
+        stall.1 = Some(Instant::now());
+    } else if let Some(since) = stall.1.take() {
+        stall.0 += since.elapsed().saturating_sub(STALL_GRACE);
+    }
+}
+
+/// Host time the GPU thread has been stuck since it started.
+fn slow_time() -> Duration {
+    let stall = gpu_stall_lock();
+    stall.0 + stall.1.map_or(Duration::ZERO, |since| since.elapsed().saturating_sub(STALL_GRACE))
 }
 
 /// Monotonic tick counter plus the wall-clock offset used by `OSGetTime`.
@@ -99,6 +136,8 @@ pub struct TimeBase {
     speed: GameSpeed,
     /// Ticks since the Wii U epoch at power-on.
     epoch_ticks_at_boot: u64,
+    /// [`slow_time`] at `speed_start`.
+    stalled_at_speed_start: Duration,
 }
 
 /// A [`TimeBase`] without its host clock: time goes on from `ticks` when loaded.
@@ -126,6 +165,7 @@ impl From<SavedTimeBase> for TimeBase {
             ticks_at_speed_start: saved.ticks,
             speed: saved.speed,
             epoch_ticks_at_boot: saved.epoch_ticks_at_boot,
+            stalled_at_speed_start: slow_time(),
         }
     }
 }
@@ -139,6 +179,7 @@ impl TimeBase {
             ticks_at_speed_start: 0,
             speed: GameSpeed::Normal,
             epoch_ticks_at_boot: duration_to_ticks(since_wiiu),
+            stalled_at_speed_start: slow_time(),
         }
     }
 
@@ -147,14 +188,23 @@ impl TimeBase {
     pub fn set_speed(&mut self, speed: GameSpeed) {
         self.ticks_at_speed_start = self.ticks_since_boot();
         self.speed_start = Instant::now();
+        self.stalled_at_speed_start = slow_time();
         self.speed = speed;
     }
 
     /// Ticks since power-on (`mftb`, `OSGetSystemTime`).
     #[inline]
     pub fn ticks_since_boot(&self) -> u64 {
+        let halves = u64::from(self.speed.halves());
         let elapsed = duration_to_ticks(self.speed_start.elapsed());
-        self.ticks_at_speed_start + elapsed * u64::from(self.speed.halves()) / 2
+        let fast = elapsed * halves / 2;
+        if halves <= 2 {
+            return self.ticks_at_speed_start + fast;
+        }
+        // Stuck GPU time runs at normal speed: never slower, so time still only goes on.
+        let stalled = slow_time().saturating_sub(self.stalled_at_speed_start);
+        let stalled = duration_to_ticks(stalled).min(elapsed);
+        self.ticks_at_speed_start + fast - stalled * (halves - 2) / 2
     }
 
     /// Host time until `ticks` more guest ticks have passed at the current speed.

@@ -169,6 +169,7 @@ fn run(mut engine: Engine, jobs: &Receiver<Job>, shared: &Shared) {
         let started = std::time::Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| match job {
             Job::Submit { mut memory, words } => {
+                wiiu_peripherals::timebase::gpu_busy(true);
                 let result = engine.submit_threaded(&mut memory, &words);
                 if engine.awaited_readbacks() > 0 {
                     // The renderer must have everything up to the readbacks to answer them.
@@ -193,6 +194,8 @@ fn run(mut engine: Engine, jobs: &Receiver<Job>, shared: &Shared) {
                 Ok(())
             }
         }));
+        // Also after a panic: a buffer that never ended must not count as stuck forever.
+        wiiu_peripherals::timebase::gpu_busy(false);
         let error = match result {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error),

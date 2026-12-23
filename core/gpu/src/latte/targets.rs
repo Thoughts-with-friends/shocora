@@ -130,6 +130,14 @@ impl Latte {
             target_level: target.level,
             target_slice: target.slice,
         });
+        // A tiled surface copied into a linear one is about to be read by the CPU: read it
+        // back, as Cemu's `LatteSurfaceCopy` does (it calls this conservative too).
+        let linear = |tile: u32| {
+            tile == tile_mode::TM_LINEAR_GENERAL || tile == tile_mode::TM_LINEAR_ALIGNED
+        };
+        if !linear(source.tile_mode) && linear(target.tile_mode) {
+            self.note_readback(target, target_key);
+        }
     }
 
     /// The host surface for `words`: a known render target, or a fresh upload.

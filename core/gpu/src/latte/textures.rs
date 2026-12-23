@@ -167,7 +167,7 @@ pub(super) fn small_tiled_readback(words: &SurfaceWords) -> Option<crate::tiling
     let in_mem1 = wiiu_mem_addr::MEM1.contains(words.address);
     let wanted = match words.format {
         R32_FLOAT => words.width == 1 && words.height <= 8,
-        R16_FLOAT => words.width <= 16 && words.height <= 8 && !in_mem1,
+        R16_FLOAT => words.width == 16 && words.height == 8 && !in_mem1,
         _ => false,
     };
     if words.tile_mode != tile_mode::TM_1D_TILED_THIN1 || words.depth > 1 || !wanted {
