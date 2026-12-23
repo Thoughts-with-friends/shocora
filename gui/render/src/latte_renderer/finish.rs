@@ -38,6 +38,8 @@ pub(super) struct Finisher {
     /// Parts handed over, and parts submitted, since the start.
     handed_over: u64,
     submitted: u64,
+    /// The queue's submission of each recent part, oldest first, to wait for one of them.
+    indices: VecDeque<(u64, wgpu::SubmissionIndex)>,
 }
 
 impl Finisher {
@@ -64,7 +66,13 @@ impl Finisher {
         }
         // Without threads, parts are finished where they are handed over.
         let jobs = (started > 0).then_some(jobs);
-        Self { jobs, pending: VecDeque::new(), handed_over: 0, submitted: 0 }
+        Self {
+            jobs,
+            pending: VecDeque::new(),
+            handed_over: 0,
+            submitted: 0,
+            indices: VecDeque::new(),
+        }
     }
 
     /// Parts handed over so far: the number of the last one.
@@ -87,9 +95,9 @@ impl Finisher {
         if let Some(encoder) = encoder {
             // No threads (any more): finished right here, in turn with the parts before it.
             self.wait_all(queue);
-            queue.submit([encoder.finish()]);
             self.handed_over += 1;
-            self.submitted += 1;
+            let index = queue.submit([encoder.finish()]);
+            self.note_submitted(Some(index));
             return;
         }
         self.pending.push_back(finished);
@@ -106,14 +114,14 @@ impl Finisher {
             match front.try_recv() {
                 Ok(buffer) => {
                     self.pending.pop_front();
-                    queue.submit([buffer]);
-                    self.submitted += 1;
+                    let index = queue.submit([buffer]);
+                    self.note_submitted(Some(index));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // Its thread died with it: what it held is lost, the rest goes on.
                     self.pending.pop_front();
-                    self.submitted += 1;
+                    self.note_submitted(None);
                 }
             }
         }
@@ -121,11 +129,38 @@ impl Finisher {
 
     fn submit_oldest(&mut self, queue: &wgpu::Queue) {
         if let Some(front) = self.pending.pop_front() {
-            if let Ok(buffer) = front.recv() {
-                queue.submit([buffer]);
-            }
-            self.submitted += 1;
+            let index = front.recv().ok().map(|buffer| queue.submit([buffer]));
+            self.note_submitted(index);
         }
+    }
+
+    /// One more part went to the queue (`None`: it was lost with its thread).
+    fn note_submitted(&mut self, index: Option<wgpu::SubmissionIndex>) {
+        /// Parts remembered: older ones are long done when a newer one is.
+        const REMEMBERED: usize = 64;
+        self.submitted += 1;
+        if let Some(index) = index {
+            self.indices.push_back((self.submitted, index));
+            if self.indices.len() > REMEMBERED {
+                self.indices.pop_front();
+            }
+        }
+    }
+
+    /// Submits the parts up to `part`, waiting for them to be finished; later ones go on.
+    pub(super) fn submit_through(&mut self, queue: &wgpu::Queue, part: u64) {
+        while self.submitted < part && !self.pending.is_empty() {
+            self.submit_oldest(queue);
+        }
+    }
+
+    /// The submission to wait for so that part `part` is done: its own, or a later one when
+    /// it is no longer remembered or was lost.
+    pub(super) fn index_of(&self, part: u64) -> Option<wgpu::SubmissionIndex> {
+        self.indices
+            .iter()
+            .find(|(submitted, _)| *submitted >= part)
+            .map(|(_, index)| index.clone())
     }
 
     /// Waits for every part handed over and submits them.

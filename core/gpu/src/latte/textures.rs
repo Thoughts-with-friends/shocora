@@ -206,6 +206,7 @@ impl Default for Latte {
     fn default() -> Self {
         Self {
             commands: Vec::new(),
+            stream: StreamHook::default(),
             color_targets: [SurfaceWords::default(); 8],
             depth_target: SurfaceWords::default(),
             targets: TargetTable::default(),

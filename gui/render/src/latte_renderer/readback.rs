@@ -14,6 +14,8 @@ pub(super) struct PendingReadback {
     target: ReadbackTarget,
     reply: ReadbackReply,
     mapped: Arc<AtomicBool>,
+    /// The part its copy was submitted with.
+    part: u64,
 }
 
 impl LatteRenderer {
@@ -61,6 +63,7 @@ impl LatteRenderer {
             target,
             reply: reply.clone(),
             mapped: Arc::default(),
+            part: 0,
         });
     }
 
@@ -75,15 +78,32 @@ impl LatteRenderer {
 
     /// `GX2DrawDone`, which the GPU thread waits for: every readback is submitted and read
     /// now, as Cemu's `LatteTextureReadback_UpdateFinishedTransfers(true)` waits for them.
+    /// Like Cemu's `WaitCommandBufferFinished`, only the parts up to the last copy are waited
+    /// for: what was drawn after it goes on to the GPU meanwhile.
     pub(super) fn sync_readbacks(&mut self) {
-        self.submit();
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.cut();
+        if let Some(part) = self.readbacks_submitting.iter().map(|(part, _)| *part).max() {
+            self.finisher.submit_through(&self.queue, part);
+            self.after_submits();
+        }
+        let Some(part) = self.readbacks_in_flight.iter().map(|pending| pending.part).max() else {
+            return;
+        };
+        let poll = match self.finisher.index_of(part) {
+            Some(index) => wgpu::PollType::Wait { submission_index: Some(index), timeout: None },
+            None => wgpu::PollType::wait_indefinitely(),
+        };
+        let _ = self.device.poll(poll);
         self.finish_readbacks();
     }
 
     /// Starts mapping readbacks whose copies were submitted.
-    pub(super) fn map_readbacks(&mut self, submitted: impl Iterator<Item = PendingReadback>) {
-        for pending in submitted {
+    pub(super) fn map_readbacks(
+        &mut self,
+        submitted: impl Iterator<Item = (u64, PendingReadback)>,
+    ) {
+        for (part, mut pending) in submitted {
+            pending.part = part;
             let mapped = Arc::clone(&pending.mapped);
             pending.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
                 if result.is_ok() {

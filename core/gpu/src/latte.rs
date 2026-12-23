@@ -373,10 +373,29 @@ struct Readbacks {
     sync: bool,
 }
 
+/// Takes render commands while a command buffer is still being executed.
+///
+/// The GPU thread sets one. Cemu's GPU thread records each draw for the host GPU as it comes
+/// and submits every few hundred: a frame built in one long command buffer reaches the host
+/// GPU while it is still being executed, not after.
+#[derive(Clone, Default)]
+pub struct StreamHook(pub Option<Arc<StreamFn>>);
+
+/// What a [`StreamHook`] calls: it takes the commands out of the vector.
+pub type StreamFn = dyn Fn(&mut Vec<RenderCommand>) + Send + Sync;
+
+impl std::fmt::Debug for StreamHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "StreamHook(set)" } else { "StreamHook(none)" })
+    }
+}
+
 /// GPU-side caches and what they need to stay coherent with the renderer.
 #[derive(Debug)]
 pub struct Latte {
     pub commands: Vec<RenderCommand>,
+    /// Where commands go during a long command buffer (see [`StreamHook`]).
+    pub stream: StreamHook,
     /// Bound render targets as declared by GX2.
     pub color_targets: [SurfaceWords; 8],
     pub depth_target: SurfaceWords,
@@ -426,6 +445,19 @@ pub struct Latte {
 
 /// A shader program in guest memory: its hash, its code, and the frame it was last checked.
 type CachedCode = (u64, Arc<[u8]>, u64);
+
+impl Latte {
+    /// After a draw: a long enough run of commands goes on to the renderer right away.
+    pub(crate) fn stream_commands(&mut self) {
+        /// Fewer wait for more: every hand-over costs the renderer one.
+        const STREAM_COMMANDS: usize = 512;
+        if self.commands.len() >= STREAM_COMMANDS
+            && let Some(hook) = &self.stream.0
+        {
+            hook(&mut self.commands);
+        }
+    }
+}
 
 /// Which texture registers and shader bindings a stage uses.
 #[derive(Debug, Clone, Copy)]

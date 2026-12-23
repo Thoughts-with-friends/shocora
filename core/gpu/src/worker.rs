@@ -102,8 +102,15 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(engine: Engine) -> Self {
+    fn spawn(mut engine: Engine) -> Self {
         let shared = Arc::new(Shared::default());
+        let hook_shared = Arc::clone(&shared);
+        engine.latte.stream = crate::latte::StreamHook(Some(Arc::new(move |commands| {
+            let mut pending = lock(&hook_shared.commands);
+            pending.append(commands);
+            stream(&mut pending, &hook_shared);
+            drop(pending);
+        })));
         let submitted = engine.timestamp;
         let targets = engine.latte.targets.clone();
         *lock(&shared.retired) = submitted;

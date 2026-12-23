@@ -593,7 +593,7 @@ impl LatteRenderer {
                 .into_iter()
                 .partition(|(part, _)| *part <= submitted);
             self.readbacks_submitting = waiting;
-            self.map_readbacks(ready.into_iter().map(|(_, readback)| readback));
+            self.map_readbacks(ready.into_iter());
         }
         if self.shows_submitting.iter().any(|(part, ..)| *part <= submitted) {
             let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.shows_submitting)

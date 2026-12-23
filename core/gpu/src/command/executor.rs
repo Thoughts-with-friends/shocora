@@ -376,6 +376,7 @@ impl CommandProcessor {
         };
         ctx.latte.draw(ctx.memory, &mut self.regs, &request);
         ctx.latte.update_readbacks();
+        ctx.latte.stream_commands();
     }
 
     fn type3(
