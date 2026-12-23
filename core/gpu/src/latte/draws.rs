@@ -420,33 +420,27 @@ pub(super) fn read_indices(source: &[u8], count: u32, kind: u32, immediate: bool
     let count = count as usize;
     let is_32 = matches!(kind, index_type::U32_LE | index_type::U32_BE);
     let big_endian = matches!(kind, index_type::U32_BE | index_type::U16_BE) || immediate;
-    if is_32 {
-        source
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(count)
-            .map(|b| {
-                if big_endian {
-                    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-                } else {
-                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-                }
-            })
-            .collect()
-    } else {
-        source
+    // One loop per byte order, without a branch inside: each one vectorizes.
+    match (is_32, big_endian) {
+        (true, true) => {
+            source.as_chunks::<4>().0.iter().take(count).map(|b| u32::from_be_bytes(*b)).collect()
+        }
+        (true, false) => {
+            source.as_chunks::<4>().0.iter().take(count).map(|b| u32::from_le_bytes(*b)).collect()
+        }
+        (false, true) => source
             .as_chunks::<2>()
             .0
             .iter()
             .take(count)
-            .map(|b| {
-                u32::from(if big_endian {
-                    u16::from_be_bytes([b[0], b[1]])
-                } else {
-                    u16::from_le_bytes([b[0], b[1]])
-                })
-            })
-            .collect()
+            .map(|b| u32::from(u16::from_be_bytes(*b)))
+            .collect(),
+        (false, false) => source
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(count)
+            .map(|b| u32::from(u16::from_le_bytes(*b)))
+            .collect(),
     }
 }

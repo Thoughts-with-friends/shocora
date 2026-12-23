@@ -42,13 +42,23 @@ impl CafeOs {
         };
         let block = Self::final_mix_block(first, frame);
         let frame_samples = self.ax.samples_per_frame();
-        let channel = |channel: u32, sample: u32| {
-            let at = block + final_mix::SAMPLES + (channel * frame_samples + sample) * 4;
-            memory.read_u32(at).unwrap_or(0).cast_signed().clamp(-32768, 32767) as i16
+        // Both channels at once: one bounds check per channel instead of one per sample.
+        let channel = |channel: u32| -> Vec<i16> {
+            let at = block + final_mix::SAMPLES + channel * frame_samples * 4;
+            memory.slice(at, frame_samples * 4).map_or_else(
+                |_| vec![0; frame_samples as usize],
+                |bytes| {
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| i32::from_be_bytes(*b).clamp(-32768, 32767) as i16)
+                        .collect()
+                },
+            )
         };
-        let played: Vec<i16> = (0..frame_samples)
-            .flat_map(|sample| [channel(0, sample), channel(1, sample)])
-            .collect();
+        let (left, right) = (channel(0), channel(1));
+        let played: Vec<i16> = left.iter().zip(&right).flat_map(|(l, r)| [*l, *r]).collect();
         self.ax.queue_output(&played);
     }
 

@@ -224,12 +224,72 @@ pub fn detile(
         }
         return;
     }
-    layout.for_each_pixel(width, height, slice, |x, y, offset| {
-        let out_offset = (y as usize * width as usize + x as usize) * bytes;
-        if let Some(pixel) = source.get(offset as usize..offset as usize + bytes) {
-            target[out_offset..out_offset + bytes].copy_from_slice(pixel);
+    detile_runs(source, layout, width, height, slice, bytes, target);
+}
+
+/// Pixels of a micro tile that lie next to each other in both the tile and the row: copied
+/// as one block. `(x, y, offset from the tile's first pixel, pixels)`.
+fn micro_tile_runs(layout: &Layout, slice: u32, bytes: u32) -> Vec<(u32, u32, u32, u32)> {
+    let origin = layout.address(0, 0, slice);
+    let mut runs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(64);
+    for y in 0..8 {
+        for x in 0..8 {
+            let offset = layout.address(x, y, slice).wrapping_sub(origin);
+            match runs.last_mut() {
+                Some(run)
+                    if run.1 == y && run.0 + run.3 == x && run.2 + run.3 * bytes == offset =>
+                {
+                    run.3 += 1;
+                }
+                _ => runs.push((x, y, offset, 1)),
+            }
         }
-    });
+    }
+    runs
+}
+
+/// [`detile`] of a tiled surface, a run of pixels at a time: a 32-bit micro tile is 16 runs
+/// of four, copied with one `memcpy` each instead of one per pixel. Tiles cut by the edge
+/// of the picture and pixels outside `source` fall back to one pixel at a time.
+fn detile_runs(
+    source: &[u8],
+    layout: &Layout,
+    width: u32,
+    height: u32,
+    slice: u32,
+    bytes: usize,
+    target: &mut [u8],
+) {
+    let runs = micro_tile_runs(layout, slice, bytes as u32);
+    let row_bytes = width as usize * bytes;
+    for tile_y in (0..height).step_by(8) {
+        for tile_x in (0..width).step_by(8) {
+            let base = layout.address(tile_x, tile_y, slice) as usize;
+            let whole = tile_x + 8 <= width && tile_y + 8 <= height;
+            for &(x, y, offset, pixels) in &runs {
+                let (px, py) = (tile_x + x, tile_y + y);
+                let start = base.wrapping_add(offset as usize);
+                let out = py as usize * row_bytes + px as usize * bytes;
+                if whole {
+                    let len = pixels as usize * bytes;
+                    if let Some(block) = source.get(start..start + len) {
+                        target[out..out + len].copy_from_slice(block);
+                        continue;
+                    }
+                }
+                for i in 0..pixels {
+                    if px + i >= width || py >= height {
+                        break;
+                    }
+                    let start = start + i as usize * bytes;
+                    let out = out + i as usize * bytes;
+                    if let Some(pixel) = source.get(start..start + bytes) {
+                        target[out..out + bytes].copy_from_slice(pixel);
+                    }
+                }
+            }
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -331,6 +391,43 @@ mod tests {
                 assert_eq!(address % 4, 0);
                 assert!(address < 64 * 64 * 4, "({x},{y}) -> {address:#x}");
                 assert!(seen.insert(address), "({x},{y}) collides at {address:#x}");
+            }
+        }
+    }
+
+    /// Intent: copying runs of pixels gives the same picture as copying each pixel at its
+    /// own address. Pass: every mode and size, also with edges cutting tiles, matches.
+    #[test]
+    fn run_detile_matches_pixel_detile() {
+        for tile_mode in
+            [TM_1D_TILED_THIN1, TM_2D_TILED_THIN1, TM_2B_TILED_THIN2, TM_3D_TILED_THIN1]
+        {
+            for bpp in [8, 16, 32, 64, 128] {
+                let layout = Layout {
+                    tile_mode,
+                    bpp,
+                    pitch: 64,
+                    height: 64,
+                    samples: 1,
+                    is_depth: false,
+                    pipe_swizzle: 1,
+                    bank_swizzle: 2,
+                };
+                let bytes = (bpp / 8) as usize;
+                let source: Vec<u8> =
+                    (0..64 * 64 * bytes * 2).map(|i| (i * 7 + i / 251) as u8).collect();
+                for (width, height) in [(64, 64), (61, 37), (5, 3)] {
+                    let mut runs = Vec::new();
+                    detile(&source, &layout, width, height, 0, &mut runs);
+                    let mut pixels = vec![0_u8; width as usize * height as usize * bytes];
+                    layout.for_each_pixel(width, height, 0, |x, y, offset| {
+                        let out = (y as usize * width as usize + x as usize) * bytes;
+                        if let Some(p) = source.get(offset as usize..offset as usize + bytes) {
+                            pixels[out..out + bytes].copy_from_slice(p);
+                        }
+                    });
+                    assert_eq!(runs, pixels, "{tile_mode} {bpp} {width}x{height}");
+                }
             }
         }
     }
