@@ -155,7 +155,12 @@ impl Latte {
         }
         let depth_words = self.depth_target;
         let depth_control = regs.get(reg::DB_DEPTH_CONTROL);
-        let wants_depth = depth_control & 0b111 != 0;
+        // Cemu's `GetActiveDepthBufferMask`: the depth buffer takes part only with the depth
+        // test (bit 1) or a stencil test (bits 0 and 7). A depth write alone does not count:
+        // BotW's pouch copies the field into a colour target at the depth buffer's address
+        // with writes on and the test off, and binding the depth buffer there made the next
+        // read of that colour see the depth surface instead (a black menu backdrop).
+        let wants_depth = depth_control & 0b1000_0011 != 0;
         let depth_target = (depth_words.is_valid() && wants_depth && !stream_only).then(|| {
             let key = Self::key_of_target(&depth_words, true);
             self.note_target(key);
