@@ -6,20 +6,28 @@
 //! of the named patch group, where the pack's code picks them up. The file:
 //!
 //! ```text
-//! # Comments start with '#'.
-//! group = TPHD_Spawner      # the patch group whose code cave holds the mailbox
-//! offset = 0                # byte offset of the mailbox in that cave
-//! Fado = 0x244, 0xFFFFFFFF  # label = words written from the offset on
+//! // A line starting with `//` is a comment; commenting out a command hides it.
+//! // group: the patch group whose code cave holds the mailbox
+//! group = TPHD_Spawner
+//! // offset: byte offset of the mailbox in that cave
+//! offset = 0
+//! // label = words written from the offset on
+//! Fado = 0x244, 0xFFFFFFFF
+//! // Zelda's door = 0x33, 0xFFFFFFFF
 //! ```
 //!
 //! A pack can also take a line of text with each command. The window then shows a text box;
 //! sending a command first writes the text, encoded and NUL-terminated, at `text_offset`:
 //!
 //! ```text
-//! text_offset = 0x14         # byte offset of the text in the cave
-//! text_size = 256            # bytes there, the NUL included
-//! text_encoding = shift_jis  # an encoding label (WHATWG), UTF-8 if left out
-//! text_default = Hello.      # what the box starts with
+//! // text_offset: byte offset of the text in the cave
+//! text_offset = 0x14
+//! // text_size: bytes there, the NUL included
+//! text_size = 256
+//! // text_encoding: an encoding label (WHATWG), UTF-8 if left out
+//! text_encoding = shift_jis
+//! // text_default: what the box starts with
+//! text_default = Hello.
 //! ```
 use super::*;
 
@@ -122,7 +130,11 @@ fn parse_commands(pack: &str, text: &str) -> Option<ModCommands> {
     let (mut text_offset, mut text_size, mut encoding, mut default) =
         (None, 256, encoding_rs::UTF_8, String::new());
     for line in text.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
+        // A line starting with `//` is a comment; commenting out a command hides it.
+        let line = line.trim();
+        if line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim());
         match key {
@@ -297,8 +309,7 @@ mod tests {
 
     #[test]
     fn reads_group_offset_and_commands() {
-        let text =
-            "# spawner\ngroup = G\noffset = 0x8\nFado = 0x244, 0xFFFFFFFF\nbad = x\nBomb = 546\n";
+        let text = "// spawner\ngroup = G\noffset = 0x8\nFado = 0x244, 0xFFFFFFFF\nbad = x\n// Door = 0x33\nBomb = 546\n";
         let commands = parse_commands("pack", text).expect("has a group");
         assert_eq!(commands.group, "G");
         assert_eq!(commands.offset, 8);
