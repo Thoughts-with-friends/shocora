@@ -11,6 +11,16 @@
 //! offset = 0                # byte offset of the mailbox in that cave
 //! Fado = 0x244, 0xFFFFFFFF  # label = words written from the offset on
 //! ```
+//!
+//! A pack can also take a line of text with each command. The window then shows a text box;
+//! sending a command first writes the text, encoded and NUL-terminated, at `text_offset`:
+//!
+//! ```text
+//! text_offset = 0x14         # byte offset of the text in the cave
+//! text_size = 256            # bytes there, the NUL included
+//! text_encoding = shift_jis  # an encoding label (WHATWG), UTF-8 if left out
+//! text_default = Hello.      # what the box starts with
+//! ```
 use super::*;
 
 /// One command of a pack: what the list shows and the words it writes.
@@ -30,6 +40,37 @@ struct ModCommands {
     group: String,
     offset: u32,
     commands: Vec<ModCommand>,
+    text: Option<TextField>,
+}
+
+/// A line of text a pack takes with its commands.
+#[derive(Debug, Clone)]
+struct TextField {
+    offset: u32,
+    size: u32,
+    encoding: &'static encoding_rs::Encoding,
+    /// What the box holds; starts as the file's `text_default`.
+    value: String,
+}
+
+impl TextField {
+    /// The words to write: the text in the field's encoding, NUL-terminated and padded to a
+    /// word. `None` when a character has no code in the encoding or the text is too long.
+    fn words(&self) -> Option<Vec<u32>> {
+        let (bytes, _, unmappable) = self.encoding.encode(&self.value);
+        if unmappable || bytes.len() >= self.size as usize {
+            return None;
+        }
+        let mut bytes = bytes.into_owned();
+        bytes.push(0);
+        bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+        Some(
+            bytes
+                .chunks(4)
+                .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+                .collect(),
+        )
+    }
 }
 
 /// The window's state while it is open.
@@ -78,6 +119,8 @@ fn parse_commands(pack: &str, text: &str) -> Option<ModCommands> {
     let mut group = None;
     let mut offset = 0;
     let mut commands = Vec::new();
+    let (mut text_offset, mut text_size, mut encoding, mut default) =
+        (None, 256, encoding_rs::UTF_8, String::new());
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
         let Some((key, value)) = line.split_once('=') else { continue };
@@ -85,6 +128,12 @@ fn parse_commands(pack: &str, text: &str) -> Option<ModCommands> {
         match key {
             "group" => group = Some(value.to_owned()),
             "offset" => offset = parse_number(value).unwrap_or(0),
+            "text_offset" => text_offset = parse_number(value),
+            "text_size" => text_size = parse_number(value).unwrap_or(text_size),
+            "text_encoding" => {
+                encoding = encoding_rs::Encoding::for_label(value.as_bytes()).unwrap_or(encoding);
+            }
+            "text_default" => default = value.to_owned(),
             _ => {
                 let words: Option<Vec<u32>> = value.split(',').map(parse_number).collect();
                 if let Some(words) = words.filter(|words| !words.is_empty()) {
@@ -94,7 +143,9 @@ fn parse_commands(pack: &str, text: &str) -> Option<ModCommands> {
             }
         }
     }
-    Some(ModCommands { pack: pack.to_owned(), group: group?, offset, commands })
+    let text =
+        text_offset.map(|offset| TextField { offset, size: text_size, encoding, value: default });
+    Some(ModCommands { pack: pack.to_owned(), group: group?, offset, commands, text })
 }
 
 /// Adds the labels of `other` (the same commands in another language) to the search text of
@@ -179,8 +230,14 @@ impl ShocoraApp {
                 let filter = normalize(&window.filter);
                 let height = (ui.available_height() - 60.0).max(120.0);
                 egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    for (p, pack) in window.packs.iter().enumerate() {
+                    for (p, pack) in window.packs.iter_mut().enumerate() {
                         ui.strong(&pack.pack);
+                        if let Some(text) = &mut pack.text {
+                            ui.horizontal(|ui| {
+                                ui.label(tr("mods.text"));
+                                ui.text_edit_singleline(&mut text.value);
+                            });
+                        }
                         for (c, command) in pack.commands.iter().enumerate() {
                             if !matches(&command.search, &filter) {
                                 continue;
@@ -209,6 +266,18 @@ impl ShocoraApp {
         if let Some((p, c)) = send {
             let pack = &window.packs[p];
             let command = &pack.commands[c];
+            if let Some(text) = &pack.text {
+                // The text goes first: the command's words are what the pack's code acts on.
+                let Some(words) = text.words() else {
+                    window.message = tr("mods.bad_text").to_string();
+                    return;
+                };
+                self.console.send(ConsoleCommand::PatchCave {
+                    group: pack.group.clone(),
+                    offset: text.offset,
+                    words,
+                });
+            }
             self.console.send(ConsoleCommand::PatchCave {
                 group: pack.group.clone(),
                 offset: pack.offset,
@@ -250,6 +319,20 @@ mod tests {
         assert!(matches(search, &normalize("fado")));
         assert!(matches(search, &normalize("npc ファド")));
         assert!(!matches(search, &normalize("ゴロン")));
+    }
+
+    #[test]
+    fn text_is_encoded_and_terminated() {
+        let text =
+            "group = G\ntext_offset = 0x14\ntext_encoding = shift_jis\ntext_default = こんにちは\n";
+        let commands = parse_commands("p", text).expect("group");
+        let field = commands.text.expect("has a text field");
+        assert_eq!(field.offset, 0x14);
+        assert_eq!(field.words(), Some(vec![0x82B1_82F1, 0x82C9_82BF, 0x82CD_0000]));
+        let ascii = TextField { value: "Hello.".into(), ..field.clone() };
+        assert_eq!(ascii.words(), Some(vec![0x4865_6C6C, 0x6F2E_0000]));
+        let too_long = TextField { size: 4, ..field };
+        assert_eq!(too_long.words(), None);
     }
 
     #[test]

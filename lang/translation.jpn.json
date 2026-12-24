@@ -250,6 +250,8 @@
   "status.item_api": "グラフィックス API",
   "mods.title": "Mod コマンド",
   "mods.filter": "検索（日本語・英語・内部名）",
+  "mods.text": "セリフ",
+  "mods.bad_text": "セリフにゲームで表示できない文字があるか、長すぎる。",
   "mods.send": "送る",
   "mods.sent": "送った: {label}",
   "mods.none": "mod_commands.txt を持つ有効なグラフィックパックがない。"

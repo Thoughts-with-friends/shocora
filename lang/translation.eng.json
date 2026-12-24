@@ -250,6 +250,8 @@
   "status.item_api": "Graphics API",
   "mods.title": "Mod commands",
   "mods.filter": "Search (name or internal name)",
+  "mods.text": "Text",
+  "mods.bad_text": "The text has a character the game cannot show, or is too long.",
   "mods.send": "Send",
   "mods.sent": "Sent: {label}",
   "mods.none": "No enabled graphic pack has a mod_commands.txt."
